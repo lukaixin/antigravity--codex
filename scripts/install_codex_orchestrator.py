@@ -12,7 +12,7 @@ import tempfile
 
 
 PLUGIN = "codex-orchestrator"
-BRIDGE = "codex-orchestrator-bridge"
+BRIDGE = "bridge"
 SIDECAR = Path("sidecars", "codex_history")
 RUNTIME_FILES = (
     "sidecar.json", "package.json", "jobs_reader.mjs", "main.mjs", "index.html", "app.js", "styles.css",
@@ -25,35 +25,16 @@ NPM_CODEX = Path(
     "npm", "node_modules", "@openai", "codex", "node_modules", "@openai",
     "codex-win32-x64", "vendor", "x86_64-pc-windows-msvc", "bin", "codex.exe",
 )
-GLOBAL_RULES = """# Antigravity / Gemini 调度规则
 
-## 任务路由与 Swarm 触发规则
 
-- **审查请求优先匹配**：只在代码审查语境按 codex-orchestrator 技能处理。普通审查由 Gemini 只读检查，“让 GPT 看看”用只读 codex_review_diff，“双模型审查”独立复核，“严格审查”额外传 strict=true。“再检查一遍”按上次模式复查。审查不写文件。
-- **审查后续**：“修复第一个问题 / 全部修复”先核对本会话最新报告、编号、仓库与 Diff 指纹，再按范围修复。不明确时先询问。“撤销刚才的修改”仅做回滚预检，确认后再执行。
-- 用户明确提及 Swarm、团队或多个 Codex 并行分工时，尽量采用 `codex_swarm_create` 拆分子任务（如多模块并行或“编码 + 单测/审查”分工）在独立 Git Worktree + 共享留言板下协作。
-- 用户明确要求交给 GPT 或 Codex（但未提 Swarm）时：小中型任务直接用单个 `codex_start`（默认不开 Swarm）；大型可并行任务先用 `ask_question` 询问使用「Codex Swarm 多人并行」还是「单个 Codex 执行」。
-- 用户未指定执行者且任务复杂或重要时，用 `ask_question` 提供「Codex Swarm 团队并行（若可拆分）/ 单个 Codex 执行 / Gemini 直接完成」供用户选择，按拍板执行，绝不擅自私开 Swarm。
-- 常规开发、问答和小中型修改默认由 Gemini 直接完成，默认不启用 Swarm。
-
-## 派单与验收
-
-- 按本次用户口令 > 面板或共享偏好 > Codex `config.toml` 选择模型和推理强度，使用 `codex_list_models` 查询并用 `codex_set_defaults` 设置共享默认值。
-
-- 任务书写明目标、文件指针、允许改动范围和验收命令。纯问答使用 `read-only`，编码使用 `workspace-write`。
-- 派发 Windows 任务时，要求含中文或其他非 ASCII 字符的命令输出使用 Python 直接写 UTF-8 字节或经确认输出 UTF-8 的命令，避免用 PowerShell 5.1 的 `Get-Content` 直接打印。
-- 派单后告知用户任务编号与目标，用 `codex_wait` 跟进。有实质变化时简要说明进展。
-- 先核对退出码、结构化报告和实际执行的验收命令，再阅读真实 diff 和新增文件。发现缺陷时，用 `codex_resume` 指明位置和重验要求。
-
-## 交付讲解
-
-严禁照抄 Codex 的 JSON、摘要或英文日志。先理解改动，再用自然中文讲清四件事：
-
-1. 一句话交代完成了什么和当前结果。
-2. 解释核心改动及其原理。
-3. 说明实测结果和仍影响使用的边界。
-4. 交代下一步及需要用户决定的事项。
-"""
+def myass_root() -> Path | None:
+    configured = os.environ.get("MYASS_ROOT") or ("D:/MyAss" if os.name == "nt" else "")
+    if not configured:
+        return None
+    path = Path(configured)
+    if not path.is_absolute() or path.resolve() != path:
+        raise ValueError("MYASS_ROOT must be an absolute directory without redirects.")
+    return path
 
 
 def read_text(file: Path) -> str:
@@ -101,11 +82,20 @@ def detect_codex(override: str | None) -> Path:
 def configure_mcp(file: Path, python: Path, codex: Path, cwd: Path, global_target: bool) -> str:
     config = {} if global_target or not file.exists() else json.loads(read_text(file))
     servers = config.setdefault("mcpServers", {})
+    # Do not start a second bridge when upgrading an upstream workspace.
+    if "codex-orchestrator-bridge" in servers:
+        if BRIDGE in servers:
+            raise ValueError("Both bridge names exist. Resolve the duplicate configuration first.")
+        servers[BRIDGE] = servers.pop("codex-orchestrator-bridge")
     server = servers.setdefault(BRIDGE, {})
     server.update(command=str(python), args=["-u", str(file.parent / "server" / "codex_async_mcp.py")])
     env = server.setdefault("env", {})
     env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8", CODEX_EXE_PATH=str(codex), CODEX_DEFAULT_CWD=str(cwd))
-    if global_target:
+    store = myass_root()
+    if store:
+        env.update(MYASS_ROOT=str(store), CODEX_JOBS_ROOT=str(store / "runtime" / "jobs"),
+                   MYASS_DEFAULT_MODEL="gpt-6.3-astra")
+    elif global_target:
         env["CODEX_JOBS_ROOT"] = str(Path.home() / ".codex" / "orchestrator_jobs")
     return as_json(config)
 
@@ -207,7 +197,12 @@ def build_plan(args: argparse.Namespace, root: Path) -> dict[Path, str]:
             plan[dest / swarm_board] = read_text(workspace / swarm_board)
         plan[dest / schema] = read_text(workspace / schema)
         plan[dest / skill] = portable_skill(read_text(workspace / skill))
-        plan[dest / "rules" / "AGENTS.md"] = GLOBAL_RULES
+        for helper in ("myass_store.py", "desktop_review.py"):
+            plan[dest / "server" / helper] = read_text(workspace / "server" / helper)
+        for name in ("product-discovery-design", "product-experience-review", "engineering-knowledge-capture"):
+            rel = Path("skills", name, "SKILL.md")
+            plan[dest / rel] = read_text(workspace / rel)
+        plan[dest / "rules" / "AGENTS.md"] = read_text(workspace / "rules" / "AGENTS.md")
         config = dest / "mcp_config.json"
         plan[config] = configure_mcp(config, python, codex, Path.home(), True)
     return plan

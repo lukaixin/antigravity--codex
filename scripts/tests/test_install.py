@@ -70,7 +70,7 @@ class TestUnifiedInstaller(unittest.TestCase):
         self.assertEqual(quota_sc["command"], "node")
 
         mcp = json.loads((orch / "mcp_config.json").read_text(encoding="utf-8"))
-        srv = mcp["mcpServers"]["codex-orchestrator-bridge"]
+        srv = mcp["mcpServers"]["bridge"]
         self.assertEqual(Path(srv["args"][1]).resolve(), (orch / "server" / "codex_async_mcp.py").resolve())
 
     def test_install_only_tri_quota_monitor(self) -> None:

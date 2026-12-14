@@ -1,8 +1,8 @@
 {
   "name": "codex-orchestrator",
   "displayName": "Codex Orchestrator",
-  "version": "1.3.0",
-  "description": "Zero-dependency async stdio MCP bridge and workflow skills enabling Antigravity (Gemini) to delegate coding tasks to local OpenAI Codex CLI (codex.exe exec / resume) on Windows without MCP timeouts.",
+  "version": "1.4.0",
+  "description": "Gemini 设计、Codex 实施、桌面验收与 MyAss 归档。桌面截图工具使用本地 Playwright。",
   "author": "antigravity-codex-suite",
   "suggestedPrompts": [
     "双模型审查一下",

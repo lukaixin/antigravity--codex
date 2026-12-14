@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "codex-orchestrator-bridge": {
+    "bridge": {
       "command": "python",
       "args": [
         "-u",
@@ -9,7 +9,10 @@
       "env": {
         "PYTHONUTF8": "1",
         "PYTHONIOENCODING": "utf-8",
-        "CODEX_EXE_PATH": "codex"
+        "CODEX_EXE_PATH": "codex",
+        "MYASS_DEFAULT_MODEL": "gpt-6.3-astra",
+        "MYASS_ROOT": "D:/MyAss",
+        "CODEX_JOBS_ROOT": "D:/MyAss/runtime/jobs"
       }
     }
   }

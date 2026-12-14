@@ -375,7 +375,7 @@ class TestPluginManifestAndConfigs(unittest.TestCase):
     def test_mcp_config_json_valid(self) -> None:
         data = json.loads(MCP_CONFIG_JSON.read_text(encoding="utf-8"))
         self.assertIn("mcpServers", data)
-        server_cfg = data["mcpServers"]["codex-orchestrator-bridge"]
+        server_cfg = data["mcpServers"]["bridge"]
         cmd_name = Path(server_cfg["command"]).name.lower()
         self.assertIn(cmd_name, {"python", "python.exe", "python3", "python3.exe"})
         self.assertEqual(server_cfg["args"][0], "-u")
@@ -469,6 +469,7 @@ class TestCodexAsyncMcpServer(unittest.TestCase):
                         "codex_cancel",
                         "codex_list_models",
                         "codex_set_defaults",
+                        "codex_capture", "codex_recall", "codex_desktop",
                         "codex_review_diff",
                         "codex_rollback",
                         "codex_swarm_create",

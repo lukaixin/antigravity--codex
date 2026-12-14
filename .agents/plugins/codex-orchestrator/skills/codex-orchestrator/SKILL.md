@@ -5,8 +5,9 @@ description: >-
   quick review, dual review, strict review, Codex review) and follow-ups on review findings
   (修复第一个问题, 全部修复, 再检查一遍, 重新审查, 撤销刚才的修改, fix findings, review again).
   Use this skill when the user explicitly asks to delegate work to Codex/GPT,
+  including “交给 Astra”, “双 Agent 协作”, “单个 Codex” or Swarm requests,
   when a complex or high-stakes task is approved for Codex delegation via ask_question,
-  or when Antigravity/Gemini needs to drive codex-orchestrator-bridge MCP tools
+  or when Antigravity/Gemini needs to drive bridge MCP tools
   (codex_start, codex_wait, codex_resume, codex_status, codex_cancel), deliver
   human-friendly progress and diff-grounded explanations (never parroting Codex output),
   perform L1/L2 acceptance checks, or troubleshoot Windows Codex sandbox errors.
@@ -14,7 +15,7 @@ description: >-
 
 # Codex Orchestrator 标准作业流程（SOP）
 
-本 Skill 定义 Antigravity / Gemini 通过 `codex-orchestrator-bridge` 调度 OpenAI Codex 执行层的完整标准流程。
+本 Skill 定义 Antigravity / Gemini 通过 `bridge` 调度 OpenAI Codex 执行层的完整标准流程。
 
 > **路由与 Hook 前提**：遵循 `GEMINI.md` 的**口令优先**原则——默认由 Gemini 直接完成常规开发；用户明确点名交给 GPT/Codex 时直接按本 SOP 派单；遇到复杂或高重要性任务且未指明执行者时，先用 `ask_question` 询问用户再决定。`.agents/hooks.json` 的 `guard-orchestrator-writes` 默认放行工作区写入，仅在开启可选严格模式（`ENFORCE_ORCHESTRATOR_STRICT=1` 或 `.codex/strict_mode.lock`）时拦截非白名单源码修改。
 
@@ -64,6 +65,8 @@ Explicit user scope and exclusions take precedence. Never start a review just be
 
 ## 阶段零：任务路由判定（派单前快速自检）
 
+先看用户明确选择。“Gemini 自己做 / 不用 Codex / 先给方案”禁止派单。只解释工具用法、举例或引用口令都不启动任务。“交给 Astra / 双 Agent 协作 / 单个 Codex”已选单人，直接派一名 Astra。`ask_question` 不可用时把选项发在对话里然后等用户回答。产品设计、桌面验收和知识查询本身无需启动 Worker。
+
 | 场景 | 动作 |
 | :--- | :--- |
 | 用户口令明确提及 **Swarm / 团队 / 多 Codex 并行分工** | **尽量启用 Swarm**：拆分为 2–6 个角色（如多模块并行或“编码 + 单测/审查”），调用 `codex_swarm_create` 分配独立 Worktree 与共享留言板。 |
@@ -74,6 +77,8 @@ Explicit user scope and exclusions take precedence. Never start a review just be
 ---
 
 ## 阶段一：需求澄清与任务书编译
+
+若涉及界面或用户流程，先用 `product-discovery-design` 明确桌面方案和 A1… 验收项，交给 Astra 的任务书需包含这些决定及可复测的本地入口。要求执行者在最终回执中写明值得沉淀的工程经验、验证依据和局限，禁止递归派单。
 
 在调用 `codex_start` 前，必须完成两件事：
 
@@ -112,7 +117,7 @@ Explicit user scope and exclusions take precedence. Never start a review just be
 - `sandbox`：默认 **`"workspace-write"`**（允许在工作区内读写与执行本地测试）。
 - `approval_policy`：默认 **`"never"`**（关键：覆盖用户 `~/.codex/config.toml` 默认的 `on-request`，避免非交互 `codex exec` 静默拒绝审批导致任务卡死）。
 - `worktree`：单任务保持 `False`；需要**并行派发多个互不干扰的编码任务**时设为 **`True`**，为每个任务自动隔离 Git worktree。
-- `model` / `reasoning_effort`：常规任务留空自动按「本次口令 > `~/.codex/orchestrator_prefs.json` 共享偏好 > Codex `config.toml` 默认」三级优先级生效；用户询问可用模型或要求切换默认模型时，可分别调用 `codex_list_models` 与 `codex_set_defaults`。
+- `model` / `reasoning_effort`：常规任务留空，依次使用当次指定、面板偏好、本插件 Astra 默认值、Codex 配置；用户询问可用模型或要求切换默认模型时，可分别调用 `codex_list_models` 与 `codex_set_defaults`。
 - `skip_git_repo_check`：当前目录已是 Git 仓库，默认保持 `False`。
 
 **派单后立刻执行**：向用户发送 **1 句话** 确认，说明已派发任务、`job_id` 与核心目标。
@@ -158,7 +163,11 @@ Explicit user scope and exclusions take precedence. Never start a review just be
 5. **防作弊核查**：确认没有删除、跳过、弱化既有测试断言，也没有用硬编码特判或空壳桩逻辑应付测试；
 6. 确认实现真正满足用户的业务意图与边界条件。
 
-### 3. 反复读机铁律——四段式人话完工讲解
+### 3. 桌面与沉淀
+
+界面改动完成后由 Gemini 用 `product-experience-review` 实际查看、交互、验收桌面页面，只检查桌面。可调用 `codex_desktop` 返回本地测试页面终态截图。未通过按阶段五处理。重要结论通过 `engineering-knowledge-capture` 归档到 D:\MyAss，不向业务仓库追加沉淀文档。用户要求只审查或不沉淀时不写知识。按实测范围区分工程结果和产品结果。
+
+### 4. 反复读机铁律——四段式人话完工讲解
 **严禁直接复读、粘贴或机械翻译 Codex 的 `summary` 或英文日志！** 验收通过后，你必须在真正读懂上述 diff 与新建代码的基础上，用清晰、有条理、好懂的中文向用户汇报 4 块内容：
 
 1. **一句话结论**：交代完成了什么、问题到底解决没有；
@@ -171,14 +180,14 @@ Explicit user scope and exclusions take precedence. Never start a review just be
 ## 阶段五：`codex_resume` 返工、消化转译与升级熔断
 
 ### 返工调用要点
-- 传入上一轮返回的 **`session_id`**（不是 `job_id`）与同一 `cwd`。
+- 保留派单模型与沙箱，`extra_config` 显式带上 `sandbox_mode="workspace-write"`（只读则 `sandbox_mode="read-only"`）。传入上一轮返回的 **`session_id`**（不是 `job_id`）与同一 `cwd`。
 - Bridge 会通过进程 `cwd` 切换目录，不会向 `codex exec resume` 传其不支持的 `-s` / `-C` 参数。
 - 返工同样遵循阶段三的静默/人话增量播报纪律。
 
 ### 返工话术模板
 
 ```markdown
-## 验收未通过项（第 <N>/3 轮返工）
+## 验收未通过项（第 <N>/2 轮返工）
 1. **缺陷位置**：`<文件路径:行号/符号>`
    - **现象/证据**：<来自 git_diff_excerpt / 文件内容 / 测试输出的具体事实>
    - **要求修改**：<明确的修复标准>
@@ -187,7 +196,7 @@ Explicit user scope and exclusions take precedence. Never start a review just be
 ```
 
 ### 熔断、阻塞与澄清的“先消化再转译”规则
-- **自动返工最多 2–3 轮**。
+- **自动返工最多 2 轮**。
 - 达到返工上限仍未通过，或 `report.status` 为 `"blocked"` / `"needs_clarification"` 时，立即停止自动循环。
 - **严禁把 Codex 原始报错、英文堆栈或 `questions_for_user` 原文直接甩给用户！** 你必须先结合上下文、`stderr_tail`、`git_diff_excerpt` 搞清来龙去脉，再用大白话向用户清晰汇报：
   - 目前已经完成了哪部分；

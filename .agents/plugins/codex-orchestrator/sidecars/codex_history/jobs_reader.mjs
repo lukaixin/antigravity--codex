@@ -46,6 +46,17 @@ function configuredDirs(value) {
 
 export async function discoverJobDirs(env = process.env) {
   const override = configuredDirs(env.CODEX_HISTORY_JOB_DIRS);
+  if (!override.length && !env.CODEX_JOBS_ROOT) {
+    const config = path.join(here, "..", "..", "mcp_config.json");
+    if (path.basename(path.dirname(config)) === "codex-orchestrator") {
+      try {
+        const jobs = JSON.parse(readFileSync(config, "utf8")).mcpServers?.bridge?.env?.CODEX_JOBS_ROOT;
+        if (jobs && path.isAbsolute(jobs)) override.push({ source: "MyAss", dir: jobs });
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    }
+  }
   const dirs = override.length ? override : [{ source: "全局", dir: path.join(codexHome(env), "orchestrator_jobs") }];
   if (!override.length) {
     if (env.CODEX_JOBS_ROOT?.trim()) dirs.push({ source: "MCP", dir: path.resolve(env.CODEX_JOBS_ROOT.trim()) });

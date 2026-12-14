@@ -12,7 +12,7 @@ REPO = Path(__file__).resolve().parents[2]
 INSTALLER = REPO / "scripts" / "install_codex_orchestrator.py"
 PLUGIN = Path(".agents", "plugins", "codex-orchestrator")
 SIDECAR = Path("sidecars", "codex_history")
-BRIDGE = "codex-orchestrator-bridge"
+BRIDGE = "bridge"
 SCHEMA_KEYS = {
     "name", "description", "logo", "suggestedPrompts", "displayName",
     "version", "author", "homepage", "repository", "disabled",
@@ -33,8 +33,12 @@ class TestInstallCodexOrchestrator(unittest.TestCase):
         shutil.copytree(REPO / "codex-history-ui", self.checkout / "codex-history-ui")
         for file in (
             Path("plugin.json"), Path("mcp_config.json"), Path("server", "codex_async_mcp.py"),
+            Path("server", "myass_store.py"), Path("server", "desktop_review.py"),
             Path("server", "swarm_board.py"), Path("server", "report_schema.json"),
-            Path("skills", "codex-orchestrator", "SKILL.md"),
+            Path("skills", "codex-orchestrator", "SKILL.md"), Path("rules", "AGENTS.md"),
+            Path("skills", "product-discovery-design", "SKILL.md"),
+            Path("skills", "product-experience-review", "SKILL.md"),
+            Path("skills", "engineering-knowledge-capture", "SKILL.md"),
         ):
             target = self.plugin / file
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -43,6 +47,7 @@ class TestInstallCodexOrchestrator(unittest.TestCase):
         self.env = {**os.environ, "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}
         # Supply a real executable for path detection without requiring Codex on the test machine.
         self.env["CODEX_EXE_PATH"] = sys.executable
+        self.env["MYASS_ROOT"] = str(self.scratch / "notes")
 
     def run_installer(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
         return subprocess.run(
@@ -111,7 +116,8 @@ class TestInstallCodexOrchestrator(unittest.TestCase):
         self.assertEqual(config["args"], ["-u", str(server)])
         self.assertEqual(Path(config["env"]["CODEX_EXE_PATH"]), Path(sys.executable))
         self.assertEqual(Path(config["env"]["CODEX_DEFAULT_CWD"]), Path.home())
-        self.assertEqual(Path(config["env"]["CODEX_JOBS_ROOT"]), Path.home() / ".codex" / "orchestrator_jobs")
+        self.assertEqual(Path(config["env"]["CODEX_JOBS_ROOT"]), self.scratch / "notes/runtime/jobs")
+        self.assertEqual(Path(config["env"]["MYASS_ROOT"]), self.scratch / "notes")
         files = (
             "assets/logo.svg", "sidecars/codex_history/main.mjs", "server/codex_async_mcp.py",
             "server/swarm_board.py", "server/report_schema.json", "rules/AGENTS.md",

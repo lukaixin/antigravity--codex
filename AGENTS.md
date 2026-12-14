@@ -22,7 +22,7 @@
 
 ## 4. 结构化回报规范（`--output-schema`）
 
-最终输出必须严格符合任务传入的 `report_schema.json`，不得省略必填字段或输出额外未定义字段：
+仅当派单传入结构化报告 Schema 时，最终输出必须严格符合任务传入的 `report_schema.json`，不得省略必填字段或输出额外未定义字段：
 
 - `status`：只能取 `"completed"`、`"blocked"` 或 `"needs_clarification"`。
   - **`completed`**：全部目标已完成，且所需验收命令已实际运行并通过。
