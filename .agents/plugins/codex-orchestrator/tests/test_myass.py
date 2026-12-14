@@ -3,6 +3,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
+import json
 from pathlib import Path
 import os
 import subprocess
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
 import desktop_review
@@ -33,6 +35,76 @@ class TestStore(unittest.TestCase):
         self.note = dict(cwd=str(self.repo), kind="engineering", title="保留筛选",
                          decision="按部门恢复筛选", evidence="返回后显示华东", limits="本机演示")
 
+    @unittest.skipUnless(os.name == "nt", "Desktop registration only exists on Windows")
+    def test_desktop_launch_is_process_scoped(self):
+        from codex_async_mcp import _build_child_env
+        marker = "CODEX_WINDOWS_REGISTERED_CORE"
+        parent = "CODEX_INTERNAL_ORIGINATOR_OVERRIDE"
+        saved = {key: os.environ.get(key) for key in (marker, parent)}
+        try:
+            os.environ[marker] = "desktop-only"
+            os.environ[parent] = "Codex Desktop"
+            child = _build_child_env()
+            self.assertNotIn(marker, child)
+            self.assertEqual(os.environ[marker], "desktop-only")
+            self.assertEqual(child.get("CODEX_PERMISSION_PROFILE"), os.environ.get("CODEX_PERMISSION_PROFILE"))
+            os.environ[parent] = "external"
+            self.assertEqual(_build_child_env()[marker], "desktop-only")
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    def test_only_local_sandbox_modes(self):
+        from codex_async_mcp import _myass_sandbox
+        for invalid in ({"sandbox": "danger-full-access"}, {"sandbox": "read-only",
+                        "extra_config": ['sandbox_mode="workspace-write"']},
+                        {"extra_config": ['sandbox_mode="danger-full-access"']},
+                        {"extra_config": ['sandbox_workspace_write.writable_roots=["D:/"]']}):
+            with self.assertRaises(ValueError):
+                _myass_sandbox("codex_start", invalid, self.home)
+        self.assertEqual(_myass_sandbox("codex_start", {}, self.home), "workspace-write")
+
+    def test_resume_validates_project_before_starting_worker(self):
+        from codex_async_mcp import StdioMcpServer
+        jobs = self.home / "runtime" / "jobs"
+        directory = jobs / "20261010-112233-0acdef"
+        directory.mkdir(parents=True)
+        meta = {"session_id": "session-test", "cwd": str(self.repo), "sandbox": "workspace-write"}
+        (directory / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        manager = Mock()
+        manager._jobs_root.return_value = jobs
+        server = StdioMcpServer(manager)
+        args = {"cwd": str(self.repo), "session_id": "session-test", "prompt": "review"}
+        # Only change the relevant key. Restoring all of os.environ on Windows
+        # would drop inherited empty Git configuration values for later tests.
+        key = "CODEX_JOBS_ROOT"
+        if key in os.environ:
+            self.addCleanup(os.environ.__setitem__, key, os.environ[key])
+        else:
+            self.addCleanup(os.environ.pop, key, None)
+        os.environ[key] = str(jobs)
+        with self.assertRaises(ValueError):
+            server._dispatch_tool("codex_resume", {**args, "cwd": str(self.root)})
+        manager.resume_job.assert_not_called()
+        server._dispatch_tool("codex_resume", args)
+        self.assertEqual(manager.resume_job.call_args.kwargs["sandbox_label"], "workspace-write")
+        self.assertEqual(manager.resume_job.call_args.kwargs["extra_config"], ['sandbox_mode="workspace-write"'])
+
+    def test_resume_cannot_widen_read_only_or_unknown_session(self):
+        from codex_async_mcp import _myass_sandbox
+        args = {"cwd": str(self.repo), "session_id": "session-test"}
+        (self.home / "older").mkdir(parents=True)
+        for saved in (False, True):
+            if saved:
+                meta = {**args, "sandbox": "read-only"}
+                (self.home / "older" / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+            self.assertEqual(_myass_sandbox("codex_resume", args, self.home), "read-only")
+            with self.assertRaises(ValueError):
+                _myass_sandbox("codex_resume", {**args, "extra_config": ['sandbox_mode="workspace-write"']}, self.home)
+
     def test_revisions_and_recall(self):
         self.assertFalse(store.recall(str(self.repo))["notes"])
         self.assertFalse(self.home.exists())
@@ -50,6 +122,15 @@ class TestStore(unittest.TestCase):
         self.assertFalse(store.recall(str(self.repo), "按部门恢复")["notes"])
         self.assertTrue(Path(newer["path"]).is_relative_to(self.home / "knowledge"))
         self.assertFalse(list(self.repo.iterdir()))
+
+    def test_grouping_and_storage_are_not_workspaces(self):
+        for relative in ("", "lab", "knowledge", "runtime/jobs", "verification", "evidence/other"):
+            path = self.home / relative
+            path.mkdir(parents=True, exist_ok=True)
+            with self.assertRaises(ValueError):
+                store.recall(str(path))
+            with self.assertRaises(ValueError):
+                store.capture(**{**self.note, "cwd": str(path)})
 
     def test_same_folder_name_different_projects(self):
         second = self.root / "other" / self.repo.name

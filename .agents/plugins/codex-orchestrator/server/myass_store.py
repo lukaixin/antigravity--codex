@@ -33,6 +33,11 @@ def project_id(cwd: str) -> str:
     if not path.is_absolute() or not path.is_dir():
         raise ValueError("Use the absolute path of the current workspace")
     root = path.resolve()
+    home = base_dir()
+    if (root in (home, home / "tools", home / "lab")
+            or any(root.is_relative_to(home / folder)
+                   for folder in ("runtime", "knowledge", "evidence", "verification"))):
+        raise ValueError("Use the active project directory, not a MyAss storage or grouping directory")
     # Git worktrees share the same common directory, independent clones do not.
     probe = subprocess.run(
         ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=root,

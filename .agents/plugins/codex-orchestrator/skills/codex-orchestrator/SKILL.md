@@ -6,7 +6,7 @@ description: >-
   (修复第一个问题, 全部修复, 再检查一遍, 重新审查, 撤销刚才的修改, fix findings, review again).
   Use this skill when the user explicitly asks to delegate work to Codex/GPT,
   including “交给 Astra”, “双 Agent 协作”, “单个 Codex” or Swarm requests,
-  when a complex or high-stakes task is approved for Codex delegation via ask_question,
+  when a complex, high-stakes or cross-module change first needs an executor choice,
   or when Antigravity/Gemini needs to drive bridge MCP tools
   (codex_start, codex_wait, codex_resume, codex_status, codex_cancel), deliver
   human-friendly progress and diff-grounded explanations (never parroting Codex output),
@@ -71,7 +71,7 @@ Explicit user scope and exclusions take precedence. Never start a review just be
 | :--- | :--- |
 | 用户口令明确提及 **Swarm / 团队 / 多 Codex 并行分工** | **尽量启用 Swarm**：拆分为 2–6 个角色（如多模块并行或“编码 + 单测/审查”），调用 `codex_swarm_create` 分配独立 Worktree 与共享留言板。 |
 | 用户明确要求交给 GPT / Codex（**未提 Swarm**） | **小中型任务**直接走单个 `codex_start`（默认不开 Swarm）；**大型可并行任务**先调 `ask_question` 询问“开启 Codex Swarm 多人并行，还是单个 Codex 执行？”。 |
-| 任务明显复杂或强调“核心 / 关键 / 复杂 / 不能出错”，且**未指定执行者** | 先调 `ask_question` 提供清晰选项（`Codex Swarm 团队并行` / `单个 Codex 执行` / `Gemini 直接完成`），按用户拍板执行，严禁私开 Swarm。 |
+| 任务明显复杂或强调“核心 / 关键 / 复杂 / 不能出错”，且**未指定执行者** | 先调 `ask_question` 提供清晰选项（`单个 Codex 执行` / `Gemini 直接完成`，可并行时加 `Codex Swarm 团队并行`）。请求本身已经明确复杂时，提问在目录探查、命令与派单之前。等用户选择，不自动开 Swarm。 |
 | 常规开发、小中型修改、问答、调研、文档（未提 GPT/Swarm） | 由 Gemini 直接完成，**默认不开 Swarm**，也不无故派给 Codex。 |
 
 ---
@@ -213,7 +213,7 @@ Explicit user scope and exclusions take precedence. Never start a review just be
   1. 先读取本次返回的 `stderr_tail` 与 `progress_file`，确认报错发生在沙箱启动阶段而非业务代码本身；
   2. 核实 `cwd` 为正常 Git 仓库且路径不含异常权限限制；
   3. 检查用户 `~/.codex/config.toml` 中与 Windows sandbox / elevation 相关的配置项是否冲突；
-  4. 若确认是本机 Windows elevated sandbox 环境故障，**先消化日志并用人话向用户说明根因与关键报错**，由用户决定修复本机 Codex sandbox 配置或在本次任务中授权调整 `sandbox` / `extra_config` 参数（严禁未经用户明确同意擅自降级为 `danger-full-access`）。
+  4. 若确认是本机 Windows elevated sandbox 环境故障，说明根因与关键报错，尝试在原权限下修复并复测。MyAss 派单仅支持 `read-only` 和 `workspace-write`，不得关闭沙箱、扩大原会话权限或私改全局配置。
 
 ### 2. `guard-orchestrator-writes` 默认放行与可选严格模式
 - **默认模式（口令优先）**：`guard_orchestrator_writes.py` 默认放行工作区所有文件写入，不阻断 Gemini 直接开发。

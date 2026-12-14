@@ -26,8 +26,6 @@ Design highlights:
 from __future__ import annotations
 
 import atexit
-
-import myass_store
 import ctypes
 import dataclasses
 import datetime
@@ -49,6 +47,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import myass_store
 from swarm_board import NAME as WORKER_NAME, atomic_write, exclusive_lock, post_message, read_messages
 
 # Configure logging strictly to stderr so stdout stays 100% pure JSON-RPC.
@@ -65,7 +64,7 @@ DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 DEFAULT_CODEX_EXE = "codex"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-VALID_SANDBOX_MODES = frozenset({"read-only", "workspace-write", "danger-full-access"})
+VALID_SANDBOX_MODES = frozenset({"read-only", "workspace-write"})
 GIT_DIFF_EXCERPT_MAX_CHARS = 8000
 MODEL_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 STANDARD_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
@@ -384,6 +383,10 @@ def _subprocess_creationflags() -> int:
 
 def _build_child_env() -> dict[str, str]:
     env = os.environ.copy()
+    # An agy launched inside a Desktop turn inherits a registration for its parent
+    # process only. The standalone CLI must provision its own Windows sandbox.
+    if os.name == "nt" and env.get("CODEX_INTERNAL_ORIGINATOR_OVERRIDE") == "Codex Desktop":
+        env.pop("CODEX_WINDOWS_REGISTERED_CORE", None)
     if env.get("CODEX_HOME", "").strip():
         env["CODEX_HOME"] = str(_codex_home())
     else:
@@ -2371,7 +2374,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "sandbox": {
                     "type": "string",
-                    "enum": ["read-only", "workspace-write", "danger-full-access"],
+                    "enum": ["read-only", "workspace-write"],
                     "default": "workspace-write",
                     "description": "Codex sandbox mode. Defaults to 'workspace-write'.",
                 },
@@ -2409,7 +2412,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "array",
                     "items": {"type": "string"},
                     "default": [],
-                    "description": "Optional extra `-c key=value` overrides.",
+                    "description": "MyAss only supports an optional sandbox_mode matching the original job. Use model and reasoning_effort fields for other choices.",
                 },
             },
             "required": ["prompt", "cwd"],
@@ -2490,7 +2493,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "array",
                     "items": {"type": "string"},
                     "default": [],
-                    "description": "Optional extra `-c key=value` overrides.",
+                    "description": "MyAss only supports an optional sandbox_mode matching the original job. Use model and reasoning_effort fields for other choices.",
                 },
             },
             "required": ["session_id", "prompt", "cwd"],
@@ -2616,6 +2619,50 @@ WORKSPACE_CURSOR = "workspace-tools"
 WORKSPACE_TOOL_NAMES = {tool["name"] for tool in WORKSPACE_TOOL_DEFINITIONS}
 
 
+def _myass_sandbox(name: str, args: dict[str, Any], jobs: Path) -> str:
+    """Preserve the sandbox of the original MyAss handoff across MCP restarts."""
+    configs = args.get("extra_config", [])
+    if not isinstance(configs, list) or len(configs) > 1:
+        raise ValueError("Use model and reasoning_effort fields, with at most one sandbox_mode")
+    requested = None
+    if configs:
+        if not isinstance(configs[0], str):
+            raise ValueError("Expected a sandbox_mode setting")
+        parsed = tomllib.loads(configs[0])
+        if set(parsed) != {"sandbox_mode"} or parsed["sandbox_mode"] not in VALID_SANDBOX_MODES:
+            raise ValueError("MyAss only accepts sandbox_mode set to read-only or workspace-write")
+        requested = parsed["sandbox_mode"]
+    if name == "codex_start":
+        mode = args.get("sandbox", "workspace-write")
+        if mode not in VALID_SANDBOX_MODES or (requested and requested != mode):
+            raise ValueError("Use a single read-only or workspace-write sandbox")
+        return mode
+
+    session = _string(args.get("session_id")).strip()
+    if not session or not SAFE_ID.fullmatch(session):
+        raise ValueError("Provide the original session_id")
+    cwd = Path(args["cwd"]).resolve()
+    for path in sorted(jobs.glob("*/meta.json"), reverse=True):
+        if path.parent.resolve() != path.parent:
+            continue
+        meta = _read_json_object(path)
+        if meta.get("session_id") != session:
+            continue
+        previous = _string(meta.get("cwd"))
+        if not previous or Path(previous).resolve() != cwd:
+            raise ValueError("Resume from the same working directory as the original job")
+        # Old resume records did not store the sandbox label. Find the original job.
+        mode = _string(meta.get("sandbox"))
+        if not mode:
+            continue
+        if mode not in VALID_SANDBOX_MODES or (mode == "read-only" and requested == "workspace-write"):
+            raise ValueError("Cannot widen a previous sandbox on resume")
+        return requested or mode
+    if requested == "workspace-write":
+        raise ValueError("Cannot confirm a writable session. Start a new scoped job instead")
+    return "read-only"
+
+
 class StdioMcpServer:
     """Zero-dependency MCP JSON-RPC 2.0 server over stdio."""
 
@@ -2699,6 +2746,15 @@ class StdioMcpServer:
         if os.environ.get("MYASS_ROOT") and name in ("codex_start", "codex_resume", "codex_swarm_create"):
             if not Path(args.get("cwd") or "").is_absolute():
                 raise ValueError("Provide the active workspace absolute path explicitly")
+        resume_sandbox = ""
+        if (os.environ.get("MYASS_ROOT") and os.environ.get("CODEX_JOBS_ROOT")
+                and name in ("codex_start", "codex_resume")):
+            mode = _myass_sandbox(name, args, self.manager._jobs_root(Path(args["cwd"])))
+            # Only pass the normalized mode. A free-form CLI override can change permissions.
+            args = {**args, "extra_config": []}
+            if name == "codex_resume":
+                resume_sandbox = mode
+                args["extra_config"] = [f"sandbox_mode={json.dumps(mode)}"]
         if name == "codex_capture":
             return myass_store.capture(**args)
         if name == "codex_recall":
@@ -2767,6 +2823,7 @@ class StdioMcpServer:
                 reasoning_effort=args.get("reasoning_effort", ""),
                 skip_git_repo_check=bool(args.get("skip_git_repo_check", False)),
                 extra_config=args.get("extra_config") or [],
+                sandbox_label=resume_sandbox,
             )
         if name == "codex_status":
             return self.manager.status_job(job_id=args.get("job_id", ""))
