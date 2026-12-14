@@ -34,6 +34,7 @@ class TestInstallCodexOrchestrator(unittest.TestCase):
         for file in (
             Path("plugin.json"), Path("mcp_config.json"), Path("server", "codex_async_mcp.py"),
             Path("server", "myass_store.py"), Path("server", "desktop_review.py"),
+            Path("server", "effort_policy.py"), Path("server", "job_insights.py"),
             Path("server", "swarm_board.py"), Path("server", "report_schema.json"),
             Path("skills", "codex-orchestrator", "SKILL.md"), Path("rules", "AGENTS.md"),
             Path("skills", "product-discovery-design", "SKILL.md"),
@@ -121,6 +122,7 @@ class TestInstallCodexOrchestrator(unittest.TestCase):
         files = (
             "assets/logo.svg", "sidecars/codex_history/main.mjs", "server/codex_async_mcp.py",
             "server/swarm_board.py", "server/report_schema.json", "rules/AGENTS.md",
+            "server/job_insights.py", "server/effort_policy.py",
             "skills/codex-orchestrator/SKILL.md",
         )
         for name in files:

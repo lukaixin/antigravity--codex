@@ -22,7 +22,7 @@ import install_codex_orchestrator as orch_installer  # noqa: E402
 
 AVAILABLE_PLUGINS = ("codex-orchestrator", "tri-quota-monitor")
 QUOTA_PLUGIN = "tri-quota-monitor"
-SUITE_VERSION = "1.4.0"
+SUITE_VERSION = "1.5.0"
 INSTALL_MANIFEST_FILE = ".install-manifest.json"
 QUOTA_RUNTIME_FILES = (
     "plugin.json",

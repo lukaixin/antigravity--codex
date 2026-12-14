@@ -116,8 +116,10 @@
   const statusLabels = new Map([
     ["running", ui("运行中", "Running")], ["completed", ui("已完成", "Completed")], ["failed", ui("失败", "Failed")],
     ["cancelled", ui("已取消", "Cancelled")], ["blocked", ui("受阻", "Blocked")], ["needs_clarification", ui("待澄清", "Needs input")],
+    ["stale", ui("运行记录已失效", "Stale record")], ["unknown", ui("待确认", "Unknown")], ["closed", ui("已关闭", "Closed")],
   ]);
   const effortLabels = new Map([
+    ["persistent", ui("persistent · 持续执行", "persistent")],
     ["minimal", ui("minimal · 极简", "minimal")], ["low", ui("low · 低", "low")], ["medium", ui("medium · 中", "medium")],
     ["high", ui("high · 高", "high")], ["xhigh", ui("xhigh · 极高", "xhigh")], ["max", ui("max · 最大", "max")], ["ultra", ui("ultra · 极限", "ultra")],
   ]);
@@ -151,6 +153,49 @@
     const label = statusLabels.get(value) ?? value ?? ui("未知", "Unknown");
     return `<span class="badge" data-state="${esc(value)}">${esc(label)}</span>`;
   };
+  const agentBadge = (value) => {
+    const label = value === "completed" ? ui("本轮已结束", "Turn ended") : (statusLabels.get(value) ?? value ?? ui("未知", "Unknown"));
+    return `<span class="badge" data-state="${esc(value)}">${esc(label)}</span>`;
+  };
+  const safeDesktopUrl = (value) => typeof value === "string" &&
+    /^codex:\/\/threads\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value) ? value : "";
+  const effortSource = (summary) => {
+    const source = summary.effort_source;
+    const reason = summary.effort_reason;
+    const sourceText = new Map([
+      ["override", ui("本次指定", "request override")], ["prefs", ui("面板偏好", "panel preference")],
+      ["auto", ui("任务书推断", "task brief")], ["gemini", ui("Gemini 选档", "Gemini routing")],
+      ["resume", ui("原会话", "resumed session")], ["quota", ui("额度保护", "quota policy")],
+      ["codex_default", ui("Codex 配置", "Codex config")],
+    ]).get(source) || source;
+    return [sourceText, reason].filter(Boolean).join(" · ");
+  };
+  function desktopControls(summary, compact = false) {
+    const url = safeDesktopUrl(summary.desktop_url);
+    if (!url) return summary.ephemeral
+      ? `<span class="muted">${ui("临时会话，无法在 Desktop 打开", "Ephemeral session cannot open in Desktop")}</span>`
+      : `<span class="muted">${ui("未取得可打开的 Desktop 会话", "No Desktop-openable session")}</span>`;
+    const label = compact ? ui("打开", "Open") : ui("在 Codex Desktop 打开", "Open in Codex Desktop");
+    return `<span class="desktop-controls"><a class="desktop-open" href="${esc(url)}">${label}</a>
+      <button type="button" data-action="copy-desktop" data-desktop-url="${esc(url)}">${ui("复制链接", "Copy link")}</button></span>`;
+  }
+  function agentTree(summary) {
+    const agents = Array.isArray(summary.insight?.agents) ? summary.insight.agents : [];
+    if (!agents.length) return "";
+    const nodes = agents.map((agent) => {
+      const link = safeDesktopUrl(agent.desktop_url);
+      const model = [agent.model, agent.reasoning_effort].filter(Boolean).join(" · ");
+      const indent = Math.min(6, Number.isInteger(agent.depth) ? agent.depth : 0);
+      return `<li class="agent-node" style="--depth:${indent}">
+        <span class="agent-branch" aria-hidden="true"></span><strong>${esc(agent.name || ui("未命名 Agent", "Unnamed agent"))}</strong>
+        ${agent.role ? `<span class="agent-role">${esc(agent.role)}</span>` : ""}<span title="${esc(agent.status_reason || "")}">${agentBadge(agent.status || "unknown")}</span>
+        ${model ? `<span class="meta-model">${esc(model)}</span>` : ""}
+        ${agent.session_id ? `<code title="${esc(agent.session_id)}">${esc(agent.session_id)}</code>` : ""}
+        ${link ? `<a class="desktop-open" href="${esc(link)}">${ui("在 Desktop 打开", "Open in Desktop")}</a><button type="button" data-action="copy-agent-session" data-session-id="${esc(agent.session_id)}">${ui("复制会话号", "Copy session")}</button>` : ""}
+      </li>`;
+    }).join("");
+    return `<section class="agent-tree"><h3>${ui("Astra 子 Agent", "Astra child agents")}</h3><ul>${nodes}</ul></section>`;
+  }
   function disclosure(key, title, content) {
     return `<details data-disclosure="${esc(key)}"><summary>${esc(title)}</summary>${content}</details>`;
   }
@@ -437,9 +482,10 @@
     const models = Array.isArray(modelsInfo.models) ? modelsInfo.models : [];
     const defaults = modelsInfo.config_defaults || { model: "", reasoning_effort: "" };
     const prefs = modelsInfo.prefs || { model: "", reasoning_effort: "" };
-    const defaultModelEntry = findModelEntry(defaults.model);
-    const defaultModelLabel = defaults.model
-      ? `${ui("跟随默认 (", "Default (")}${defaultModelEntry?.display_name || defaults.model})`
+    const defaultSlug = modelsInfo.plugin_default_model || defaults.model;
+    const defaultModelEntry = findModelEntry(defaultSlug);
+    const defaultModelLabel = defaultSlug
+      ? `${ui("跟随默认 (", "Default (")}${defaultModelEntry?.display_name || defaultSlug})`
       : ui("跟随 Codex 默认", "Codex default");
 
     const modelOptions = [`<option value="">${esc(defaultModelLabel)}</option>`];
@@ -452,7 +498,7 @@
     modelSelect.innerHTML = modelOptions.join("");
     modelSelect.value = prefs.model || "";
 
-    const activeSlug = prefs.model || defaults.model;
+    const activeSlug = prefs.model || defaultSlug;
     const activeEntry = findModelEntry(activeSlug);
     const efforts = activeEntry?.efforts?.length
       ? activeEntry.efforts
@@ -460,7 +506,11 @@
     const defaultEffortHint = !prefs.model && defaults.reasoning_effort
       ? defaults.reasoning_effort
       : (activeEntry?.default_reasoning_level || defaults.reasoning_effort || "");
-    const defaultEffortLabel = defaultEffortHint ? `${ui("跟随默认 (", "Default (")}${defaultEffortHint})` : ui("跟随默认", "Default");
+    const astraSmart = activeSlug === "gpt-6.3-astra";
+    const defaultEffortLabel = astraSmart
+      ? ui("智能分配（按任务）", "Smart routing (by task)")
+      : defaultEffortHint ? `${ui("跟随 Codex 配置 (", "Use Codex config (")}${defaultEffortHint})`
+        : ui("跟随 Codex 配置", "Use Codex config");
 
     const effortOptions = [`<option value="">${esc(defaultEffortLabel)}</option>`];
     for (const level of efforts) {
@@ -471,6 +521,11 @@
     }
     effortSelect.innerHTML = effortOptions.join("");
     effortSelect.value = prefs.reasoning_effort || "";
+    effortSelect.title = prefs.reasoning_effort
+      ? ui(`已固定为 ${prefs.reasoning_effort}，新任务会使用这个强度。`, `Fixed at ${prefs.reasoning_effort} for new jobs.`)
+      : astraSmart
+        ? ui("Astra 将按任务风险和范围选择思考强度。每次任务会记录实际选择和原因。", "Astra chooses effort from task risk and scope. Each job records the actual choice and reason.")
+        : ui("新任务跟随 Codex 配置。", "New jobs use the Codex configuration.");
 
     const hasChoices = models.length > 0 || Boolean(prefs.model);
     modelSelect.disabled = prefsSaving || !hasChoices;
@@ -558,7 +613,8 @@
     const html = jobs.map((job) => `
       <button class="job" type="button" data-job="${esc(job.job_id)}"${job.job_id === selected ? ' aria-current="true"' : ""}>
         <span class="job-heading"><strong>${esc(job.title)}</strong>${badge(job.status)}</span>
-        <span class="job-meta">${esc([job.source, job.cwd_name || job.mode, job.model, time(job.started_at)].filter(Boolean).join(" · "))}</span>
+        <span class="job-meta">${esc([job.source, job.cwd_name || job.mode, job.model, job.reasoning_effort, time(job.started_at)].filter(Boolean).join(" · "))}</span>
+        ${job.status_reason ? `<span class="job-reason">${esc(job.status_reason)}</span>` : ""}
       </button>`).join("") || `<p class="empty">${ui("没有符合条件的任务。", "No matching jobs.")}</p>`;
     replaceList(html);
   }
@@ -894,6 +950,10 @@
       : ui("暂无对话。启用工具与命令可查看执行记录。", "No messages. Enable tools to see the command log.");
     const token = summary.token_usage;
     const modelTag = formatModelTag(summary.model, summary.reasoning_effort);
+    const selection = effortSource(summary);
+    const desktop = desktopControls(summary);
+    const staleReason = summary.status === "stale" && summary.status_reason
+      ? `<p class="status-reason">${esc(summary.status_reason)}</p>` : "";
     const roundBar = summary.session_id ? `
       <nav class="rounds" aria-label=ui("会话轮次", "Turns")>
         ${rounds.map((round, i) => `<button type="button" data-round="${esc(round.job_id)}"
@@ -902,13 +962,16 @@
     detail.innerHTML = `
       <header class="session">
         <div class="session-title"><h2>${esc(summary.title)}</h2>${badge(summary.status)}</div>
-        <div class="meta"><span>${esc(english ? new Map([["全局", "Global"], ["工作区", "Workspace"], ["自定义", "Custom"]]).get(summary.source) || summary.source : summary.source)} · ${esc(summary.mode)}</span>${modelTag ? `<span class="meta-model">${ui("模型", "Model")} ${esc(modelTag)}</span>` : ""}<span>${esc(time(summary.started_at))}</span>
+        <div class="meta"><span>${esc(english ? new Map([["全局", "Global"], ["工作区", "Workspace"], ["自定义", "Custom"]]).get(summary.source) || summary.source : summary.source)} · ${esc(summary.mode)}</span>${modelTag ? `<span class="meta-model">${ui("模型", "Model")} ${esc(modelTag)}</span>` : ""}${selection ? `<span class="meta-selection" title="${esc(selection)}">${ui("选择", "Selection")} ${esc(selection)}</span>` : ""}<span>${esc(time(summary.started_at))}</span>
           <span>${ui("耗时", "Duration")} ${esc(duration(summary.duration_seconds))}</span>
           <span>${ui("Token 输入", "Tokens in")} ${esc(number.format(token.input_tokens))} ${ui("/ 输出", "/ out")} ${esc(number.format(token.output_tokens))}</span></div>
         <div class="cwd" title="${esc(summary.session_id)}">${esc(summary.cwd || ui("工作目录未知", "Unknown directory"))}</div>
+        <div class="desktop-row">${desktop}</div>
+        ${staleReason}
         ${roundBar}
       </header>
       <div class="conversation">
+        ${agentTree(summary)}
         ${promptBubble(prompt)}
         <div class="timeline-head">
           <h3>${ui("执行时间线", "Timeline")}</h3>
@@ -1222,6 +1285,18 @@
     if (!actionBtn) return;
     const action = actionBtn.dataset.action;
 
+    if (action === "copy-desktop") {
+      const url = safeDesktopUrl(actionBtn.dataset.desktopUrl);
+      if (url) await copyText(url, ui("Codex Desktop 链接已复制。", "Codex Desktop link copied."));
+      return;
+    }
+    if (action === "copy-agent-session") {
+      const sessionId = actionBtn.dataset.sessionId || "";
+      if (/^[0-9a-f-]{36}$/i.test(sessionId)) {
+        await copyText(sessionId, ui("子 Agent 会话号已复制。", "Child-agent session ID copied."));
+      }
+      return;
+    }
     if (action === "report" && current) return previewReport(current);
     if (action === "copy" && current) {
       await copyText(current.prompt, ui("任务书已复制。", "Brief copied."));

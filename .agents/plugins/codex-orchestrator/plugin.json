@@ -1,7 +1,7 @@
 {
   "name": "codex-orchestrator",
   "displayName": "Codex Orchestrator",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Gemini 设计、Codex 实施、桌面验收与 MyAss 归档。桌面截图工具使用本地 Playwright。",
   "author": "antigravity-codex-suite",
   "suggestedPrompts": [

@@ -14,6 +14,12 @@ trigger: always_on
 - “审查一下”默认 Gemini 单独只读。“让 Codex 审查”只让 Codex 检查。“双模型审查 / 严格审查”由双方独立只读复核。用 `codex_review_diff` 检查相对 HEAD 的已跟踪改动，明确未跟踪文件不在该范围。修复前核对报告编号和指纹。单独审查不自动修复、归档或提交。
 - 用户问操作方法时只解释。不要替用户全局修改设置或关闭沙箱。涉及额外授权的操作单独确认。
 
+## Astra 分档与任务可见性
+
+- 委托前按实际目标选 `task_level`，不要按任务书长度选。局部小改用 simple，常规开发用 standard，复杂联动用 complex，重大架构用 architecture，高质量动画或高难算法用 creative。无法判断用 auto。只有用户明确要求长时间自主推进时才用 long_running。`reasoning_effort` 仅在用户明确指定档位时传，面板偏好由 Bridge 读取。返工默认不传这两个参数，继承原档。
+- 派单后用回执的 `model`、`reasoning_effort`、`effort_reason` 简述选档。首次收到非空 `desktop_url` 时和最终答复里，都用原值给出 Markdown 链接「在 Codex Desktop 打开」，同时给出 job_id。链接可能在第一次 `codex_wait` 才出现。临时任务或无链接时提供进度文件，勿伪造链接。
+- 查询当前项目任务、进度、子 Agent 或失效记录时，直接调用 `codex_list_jobs(cwd=当前项目绝对路径)`，必要时用 `codex_status(job_id)`。仅查询，不另派任务。按 `agents` 报告父子关系、职责、状态、模型、档位和可用链接。子 Agent 本轮结束不代表验收通过。`stale` 表示记录已失效，说明依据，停止等待，不自动重派、删除记录或结束进程。
+
 ## 协作顺序
 
 1. 产品、界面、交互改版由 Gemini 使用 `product-discovery-design`。交付前先定目标、首屏层级、关键路径、验收标准，用户只要方案时止于方案。

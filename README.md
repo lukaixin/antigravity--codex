@@ -26,6 +26,28 @@
 
 执行者选择由 [规则](.agents/plugins/codex-orchestrator/rules/AGENTS.md) 和 Skill 指导，复杂度由 Gemini 判断。想要确定的分工，请直接说出执行者和边界。MCP 权限弹窗是另一个环节，首次调用按所示工具和目录确认。新对话重新选择，不需开放全部权限。直接使用 Codex 不加载 Antigravity 的插件规则。
 
+## 1.5.0 的选档、会话与运行状态
+
+打开 Antigravity 的「Codex 对话」面板。需要自动选档时把 Astra 的思考强度设为「智能分配」。插件不改 `~/.codex/config.toml`，独立使用 Codex 时保留原设置。
+
+| 任务 | Gemini 选择的 task_level | 新任务的目标档位 |
+| --- | --- | --- |
+| 单点查询、文案和局部小改 | simple | medium |
+| 常规功能和测试 | standard | high |
+| 复杂约束或跨模块联动 | complex | xhigh |
+| 核心架构、重大数据迁移 | architecture | max |
+| 高质量动画、高难度算法 | creative | ultra |
+| 明确要求长时间自主推进 | long_running | persistent |
+
+- Gemini 按目标判断复杂度，未分类时插件根据任务书推断。自动推断不会选 persistent。每个 Swarm Worker 独立选档。自动分配针对 `gpt-6.3-astra`，实际可用档位以本机模型目录为准。
+- 临时调整可以说「这次让 Astra 用 high，别改默认配置」。新任务优先遵从单次指定，其次是插件固定偏好，再由智能分配决定。返工默认继承原会话模型和档位。启用低额度降级时，符合条件且未单次指定的新任务可能降为 medium。实际档位与选择依据随派单返回。
+- 查询进度可以说「查本项目最近的 Codex 任务，列出思考档位、子 Agent、状态和 Desktop 链接」。`codex_list_jobs(cwd=当前项目绝对目录)` 默认返回同一目录最近 25 次任务，允许 1 到 100 的 limit。省略 cwd 只列本次 MCP 进程的任务。`codex_status(job_id)` 能定位以前的记录，历史快照仅用于查询。
+- 桌面端的默认列表可能不显示 `exec` 会话。生成 session_id 后，点 Gemini 回复、进度记录或「Codex 对话」里的「在 Codex Desktop 打开」。若客户端拦截自定义协议，用「复制链接」，在 Windows 按 Win+R 粘贴打开。只有本机已存在的持久会话可打开。临时只读审查不生成链接。插件不修改 Codex 会话数据库或侧栏分类。
+- 同一会话多次返工共用会话链接和下属 Agent 树。面板显示子 Agent 的名称、职责、档位与可验证状态。子 Agent 本轮已结束不代表业务验收通过。本机索引或记录不可用时，层级可能不完整。没有状态证据时保留未知。
+- 原记录仍是 running，但进程已退出或 PID 已被复用时显示「运行记录已失效」(`stale`)。只读判断不会修改日志、重复派单或杀死进程。先核对工作区和已有结果，再决定是否继续。
+
+桌面链接使用 [Codex 本地会话协议](https://developers.openai.com/codex/app/commands/)，默认列表的来源过滤见 [Codex App Server](https://developers.openai.com/codex/app-server/)。
+
 ## 三个 Skill 和原有编排器
 
 1. [product-discovery-design](.agents/plugins/codex-orchestrator/skills/product-discovery-design/SKILL.md) 明确首屏、状态和可复测的验收项。

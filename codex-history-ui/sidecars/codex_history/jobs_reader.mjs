@@ -18,6 +18,10 @@ const eventTypes = new Set([
   "command_execution", "file_change", "error", "turn.completed",
 ]);
 const validId = (id) => typeof id === "string" && /^[a-zA-Z0-9]/.test(id) && !/[^a-zA-Z0-9_-]/.test(id);
+// Codex Desktop accepts persistent local thread UUIDs. Do not turn arbitrary
+// text from a task log into a deep link.
+const validThreadId = (id) => typeof id === "string" &&
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
 const pathKey = (p) => process.platform === "win32" ? p.toLowerCase() : p;
 const str = (value) => typeof value === "string" ? value : "";
 const obj = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -366,13 +370,17 @@ function modelState(env) {
   const prefs = { model: str(raw?.model), reasoning_effort: str(raw?.reasoning_effort), updated_at: str(raw?.updated_at) };
   if (raw) prefs.auto_downgrade = raw.auto_downgrade === true;
   const configDefaults = config ?? { model: "", reasoning_effort: "" };
+  const pluginModel = str(env.MYASS_DEFAULT_MODEL).trim() ||
+    str(parseObject(readText(path.join(here, "..", "..", "mcp_config.json")))?.mcpServers?.bridge?.env?.MYASS_DEFAULT_MODEL);
+  const selected = prefs.model || pluginModel || configDefaults.model;
   return {
     file, known,
     info: {
       models, config_defaults: configDefaults, prefs,
+      ...(pluginModel ? { plugin_default_model: pluginModel } : {}),
       effective: {
-        model: prefs.model || configDefaults.model,
-        reasoning_effort: prefs.reasoning_effort || configDefaults.reasoning_effort,
+        model: selected,
+        reasoning_effort: prefs.reasoning_effort || (selected === "gpt-6.3-astra" ? "auto" : configDefaults.reasoning_effort),
       },
       cache_available: cacheAvailable,
     },
@@ -415,7 +423,7 @@ export function saveModelPrefs(input, env = process.env) {
     throw new ModelPrefsError("Invalid model slug");
   }
   if (model && known.size && !known.has(model)) throw new ModelPrefsError(`Unknown model: ${model}`);
-  const efforts = known.size ? known.get(model || defaults.model) ?? [] : standardEfforts;
+  const efforts = known.size ? known.get(model || info.plugin_default_model || defaults.model) ?? [] : standardEfforts;
   if (effort && !efforts.includes(effort) && !hasEffort && model !== prefs.model) effort = "";
   if (hasEffort && (typeof effort !== "string" || (effort && !efforts.includes(effort)))) {
     throw new ModelPrefsError("Unsupported reasoning_effort for the selected model");
@@ -510,6 +518,11 @@ const systemTitle = /^(?:guardian review|new (?:chat|thread|session|conversation
 // Keep prompts searchable without adding them to serialized summaries.
 const jobPrompts = new WeakMap();
 let sessionTitleCache;
+let insightCache;
+
+function desktopUrl(sessionId, ephemeral = false) {
+  return !ephemeral && validThreadId(sessionId) ? `codex://threads/${sessionId}` : "";
+}
 
 function sessionTitles(env) {
   try {
@@ -593,7 +606,7 @@ async function readJob(job, details = false, titles) {
     token_usage: events.tokenUsage,
   };
   jobPrompts.set(summary, prompt);
-  if (!details) return { summary };
+  if (!details) return { summary, meta };
 
   const [progress, stderr] = await Promise.all([
     readJobFile(job, "progress.md"),
@@ -624,6 +637,123 @@ async function readIndex(index, titles, detailId) {
   return jobs;
 }
 
+async function insightScript(env) {
+  const configured = str(env.CODEX_ORCHESTRATOR_SERVER).trim();
+  // An explicit server path is an administrator-supplied integration setting.
+  // Otherwise only inspect the installed plugin sibling or this repository's
+  // known development location. Never walk ancestors looking for executables.
+  const candidates = configured ? [configured] : [
+    path.resolve(here, "..", "..", "server", "codex_async_mcp.py"),
+    path.resolve(here, "..", "..", "..", ".agents", "plugins", "codex-orchestrator", "server", "codex_async_mcp.py"),
+  ];
+  for (const candidate of candidates) {
+    const server = path.resolve(candidate);
+    const insight = path.join(path.dirname(server), "job_insights.py");
+    const [serverInfo, insightInfo] = await Promise.all([stat(server).catch(() => null), stat(insight).catch(() => null)]);
+    if (serverInfo?.isFile() && insightInfo?.isFile()) return insight;
+  }
+  return "";
+}
+
+async function insightPython(script, env) {
+  const configured = str(env.CODEX_ORCHESTRATOR_PYTHON).trim();
+  if (configured) return configured;
+  const config = path.join(path.dirname(path.dirname(script)), "mcp_config.json");
+  const command = parseObject(readText(config))?.mcpServers?.bridge?.command;
+  if (typeof command === "string" && path.isAbsolute(command)) {
+    const info = await stat(command).catch(() => null);
+    if (info?.isFile()) return command;
+  }
+  return "python";
+}
+
+function safeInsight(value) {
+  if (!obj(value)) return null;
+  const state = str(value.effective_status);
+  const agents = Array.isArray(value.agents) ? value.agents.filter(obj).slice(0, 32).map((agent) => ({
+    session_id: str(agent.session_id), parent_id: str(agent.parent_id), name: str(agent.name).slice(0, 120),
+    role: str(agent.role).slice(0, 120), status: str(agent.status), status_reason: str(agent.status_reason).slice(0, 500), model: str(agent.model),
+    reasoning_effort: str(agent.reasoning_effort), depth: Number.isInteger(agent.depth) && agent.depth >= 0 ? agent.depth : 0,
+    desktop_url: desktopUrl(str(agent.session_id), false),
+  })) : [];
+  return {
+    effective_status: ["running", "stale", "completed", "failed", "cancelled", "blocked", "needs_clarification"].includes(state) ? state : "",
+    status_reason: str(value.status_reason).slice(0, 500),
+    desktop_url: desktopUrl(str(value.desktop_url).replace(/^codex:\/\/threads\//, ""), false),
+    agents,
+  };
+}
+
+async function readInsights(jobs, env) {
+  const snapshots = jobs.map(({ summary, meta }) => ({
+    job_id: summary.job_id, session_id: summary.session_id || "", status: summary.status,
+    pid: Number.isSafeInteger(meta?.pid) ? meta.pid : null, started_at: summary.started_at || "",
+    ephemeral: meta?.ephemeral === true || Array.isArray(meta?.command) && meta.command.includes("--ephemeral"),
+  }));
+  const key = JSON.stringify(snapshots);
+  if (insightCache?.key === key && Date.now() - insightCache.created < 2500) return insightCache.value;
+  const script = await insightScript(env);
+  if (!script) return new Map();
+  const python = await insightPython(script, env);
+  const result = await new Promise((resolve) => {
+    const child = spawn(python, ["-u", script, "--batch"], {
+      env: { ...process.env, ...env }, windowsHide: true, stdio: ["pipe", "pipe", "ignore"],
+    });
+    const chunks = [];
+    let bytes = 0;
+    let done = false;
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => { child.kill(); finish(null); }, 2500);
+    child.on("error", () => finish(null));
+    child.on("close", (code) => {
+      if (code !== 0) return finish(null);
+      finish(parseObject(Buffer.concat(chunks, bytes).toString("utf8")));
+    });
+    child.stdout.on("data", (chunk) => {
+      const part = chunk.subarray(0, Math.max(0, 1024 * 1024 - bytes));
+      bytes += part.length;
+      if (part.length) chunks.push(part);
+      if (bytes >= 1024 * 1024) { child.kill(); finish(null); }
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(JSON.stringify({ jobs: snapshots }), "utf8");
+  });
+  const output = new Map();
+  const values = obj(result?.jobs) ? result.jobs : {};
+  for (const summary of snapshots) {
+    const insight = safeInsight(values[summary.job_id]);
+    if (insight) output.set(summary.job_id, insight);
+  }
+  insightCache = { key, created: Date.now(), value: output };
+  return output;
+}
+
+async function attachInsights(jobs, env) {
+  const insights = await readInsights(jobs, env);
+  for (const entry of jobs) {
+    const insight = insights.get(entry.summary.job_id);
+    const meta = entry.meta ?? {};
+    entry.summary.effort_source = str(meta.effort_source) || "";
+    entry.summary.effort_reason = str(meta.effort_reason) || "";
+    entry.summary.ephemeral = meta.ephemeral === true || Array.isArray(meta.command) && meta.command.includes("--ephemeral");
+    entry.summary.desktop_url = desktopUrl(entry.summary.session_id, entry.summary.ephemeral);
+    entry.summary.insight = insight;
+    if (entry.summary.ephemeral && insight) entry.summary.insight = { ...insight, desktop_url: "", agents: [] };
+    if (insight?.effective_status) {
+      entry.summary.recorded_status = entry.summary.status;
+      entry.summary.status = insight.effective_status;
+      entry.summary.status_reason = insight.status_reason;
+      if (insight.effective_status === "stale") entry.summary.duration_seconds = null;
+    }
+  }
+  return jobs;
+}
+
 export function filterJobs(jobs, { q = "", status = "" } = {}) {
   const query = str(q).trim().toLowerCase();
   return jobs.filter((job) =>
@@ -634,7 +764,7 @@ export function filterJobs(jobs, { q = "", status = "" } = {}) {
 }
 
 export async function listJobs(filters, env = process.env) {
-  const jobs = await readIndex(await indexJobs(env), sessionTitles(env));
+  const jobs = await attachInsights(await readIndex(await indexJobs(env), sessionTitles(env)), env);
   const summaries = jobs.map(({ summary }) => summary).sort((a, b) => chronological(b, a));
   return filterJobs(summaries, filters);
 }
@@ -643,7 +773,7 @@ export async function getJob(id, env = process.env) {
   if (!validId(id)) return null;
   const index = await indexJobs(env);
   if (!index.has(id)) return null;
-  const jobs = await readIndex(index, sessionTitles(env), id);
+  const jobs = await attachInsights(await readIndex(index, sessionTitles(env), id), env);
   const detail = jobs.find(({ summary }) => summary.job_id === id);
   const sid = detail.summary.session_id;
   const relatedJobs = sid

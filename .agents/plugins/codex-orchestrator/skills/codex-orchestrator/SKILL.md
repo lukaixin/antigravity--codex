@@ -4,7 +4,7 @@ description: >-
   Use for code review requests (帮我审查一下, 双模型审查, 严格审查, 让 GPT 看看,
   quick review, dual review, strict review, Codex review) and follow-ups on review findings
   (修复第一个问题, 全部修复, 再检查一遍, 重新审查, 撤销刚才的修改, fix findings, review again).
-  Use this skill when the user explicitly asks to delegate work to Codex/GPT,
+  Use for Codex task progress, Desktop links, stale jobs, child agents, reasoning effort and delegation to Codex/GPT,
   including “交给 Astra”, “双 Agent 协作”, “单个 Codex” or Swarm requests,
   when a complex, high-stakes or cross-module change first needs an executor choice,
   or when Antigravity/Gemini needs to drive bridge MCP tools
@@ -117,10 +117,17 @@ Explicit user scope and exclusions take precedence. Never start a review just be
 - `sandbox`：默认 **`"workspace-write"`**（允许在工作区内读写与执行本地测试）。
 - `approval_policy`：默认 **`"never"`**（关键：覆盖用户 `~/.codex/config.toml` 默认的 `on-request`，避免非交互 `codex exec` 静默拒绝审批导致任务卡死）。
 - `worktree`：单任务保持 `False`；需要**并行派发多个互不干扰的编码任务**时设为 **`True`**，为每个任务自动隔离 Git worktree。
-- `model` / `reasoning_effort`：常规任务留空，依次使用当次指定、面板偏好、本插件 Astra 默认值、Codex 配置；用户询问可用模型或要求切换默认模型时，可分别调用 `codex_list_models` 与 `codex_set_defaults`。
+- 按实际目标指定 `task_level`。小改、只读单点核查用 `simple` → medium，常规开发用 `standard` → high，复杂需求和跨模块联动用 `complex` → xhigh，重大架构重构用 `architecture` → max，高质量动画和高难算法用 `creative` → ultra。`auto` 由插件按任务书判断。只有用户明确要求长时间自主执行才可用 `long_running` → persistent。Swarm 每个 Worker 单独判断。
+- `model` 和 `reasoning_effort` 默认省略，只有用户明确指定才传。用户单次指定优先于固定偏好，未固定的 Astra 自动分档。读取配置用 `codex_list_models`，用户要求恢复智能分配时用 `codex_set_defaults(reasoning_effort="")`，保留其他偏好。不要改全局 Codex 配置。
 - `skip_git_repo_check`：当前目录已是 Git 仓库，默认保持 `False`。
 
-**派单后立刻执行**：向用户发送 **1 句话** 确认，说明已派发任务、`job_id` 与核心目标。
+**派单后**简述任务目标、`job_id`、返回的 `model`、`reasoning_effort`、`effort_reason`。首次取得 `desktop_url` 时和最终答复都给出「在 Codex Desktop 打开」Markdown 链接，链接地址原样使用工具返回值。启动时为空就检查首轮 `codex_wait`，后续有值时补发。不要把 job_id 拼成链接。临时审查、尚无 ID 或无链接时提供 `progress_file`，说明链接不可用。
+
+### 查看进展和层级
+
+- 只查询时直接用 `codex_list_jobs(cwd=当前项目绝对路径)` 查看最近任务，跨对话也可用。按指定 job_id 用 `codex_status`。同一 session_id 的不同轮次共用会话树，不能重复计算 Agent 数。
+- 从 `agents` 展示当前会话的子 Agent 名称、职责、深度、模型、档位和状态，按需附独立链接。状态未知就写未确认。子 Agent 本轮结束仅代表本轮停止，交付仍要单独验收。内部子 Agent 与外部 Swarm Worker 分开说明。
+- 发现 `stale` 时报告 `status_reason`，不再对它等待、取消或自动重派。只有同一 MCP 进程持有的任务才可取消。旧进程留下的历史记录只供查询，切勿按历史 PID 操作进程。
 
 ---
 
@@ -134,7 +141,7 @@ Explicit user scope and exclusions take precedence. Never start a review just be
 | :--- | :--- |
 | `status == "running"` 且 `has_new_progress == True` | **消化底层事件后用人话播报**：向用户发送 **1–2 句自然、通俗的中文进度**（说明“正在查什么、改到哪了、测出啥了”，附 `elapsed_seconds`），**严禁照抄原始事件日志或英文命令输出**；随后继续下一轮 `codex_wait`。 |
 | `status == "running"` 且 `has_new_progress == False` 且 `silent_seconds < 90` | **保持静默不发消息打扰用户**，直接进入下一轮 `codex_wait`。 |
-| `status == "running"` 且 `silent_seconds >= 90` | 主动向用户提示 **一次**：“Codex 已连续思考超过 90 秒，进程仍在运行（耗时 `elapsed_seconds`s，进度日志：`<progress_file>`）”，询问继续等待或调用 `codex_cancel` 取消。 |
+| `status == "running"` 且 `silent_seconds >= 90` | 主动向用户提示 **一次**：“已连续 90 秒没有新进展，进程仍在运行（耗时 `elapsed_seconds`s，进度日志：`<progress_file>`）”，询问继续等待或调用 `codex_cancel` 取消。 |
 | `status in ("completed", "failed", "cancelled")` | 结束轮询，转入阶段四真实 diff 验收与人话讲解。 |
 
 > 提示：如需中途查看所有任务或强制中止失控任务，可分别调用 `codex_list_jobs()`、`codex_status(job_id)`、`codex_cancel(job_id)`（Windows 下会清理整棵子进程树）；需要严格安全回滚某次任务改动可调用 `codex_rollback(job_id, dry_run=True/False)`；需要多 Codex 并行分工协作与同伴留言板互通，可调用 `codex_swarm_create` / `codex_swarm_wait` / `codex_swarm_post` / `codex_swarm_merge` / `codex_swarm_cancel`；若终态返回 `rate_limited: true`，应带上已有进度与 Diff 提示由 Gemini 接管未完成部分。
@@ -180,7 +187,7 @@ Explicit user scope and exclusions take precedence. Never start a review just be
 ## 阶段五：`codex_resume` 返工、消化转译与升级熔断
 
 ### 返工调用要点
-- 保留派单模型与沙箱，`extra_config` 显式带上 `sandbox_mode="workspace-write"`（只读则 `sandbox_mode="read-only"`）。传入上一轮返回的 **`session_id`**（不是 `job_id`）与同一 `cwd`。
+- 默认不传 `model`、`reasoning_effort`、`task_level`，按原会话继承模型与档位。用户明确指定时按本次选择。保留派单沙箱，`extra_config` 显式带上 `sandbox_mode="workspace-write"`（只读则 `sandbox_mode="read-only"`）。传入上一轮返回的 **`session_id`**（不是 `job_id`）与同一 `cwd`。
 - Bridge 会通过进程 `cwd` 切换目录，不会向 `codex exec resume` 传其不支持的 `-s` / `-C` 参数。
 - 返工同样遵循阶段三的静默/人话增量播报纪律。
 

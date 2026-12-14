@@ -291,6 +291,60 @@ test("connects exec and resume via session and normalizes timeline item updates"
   assert.equal(resumed.report_raw, '{"status":');
 });
 
+test("adds safe Desktop links, stale state, and child agents from the read-only insight helper", async () => {
+  const helperRoot = path.join(fixture, "insights");
+  const helper = path.join(helperRoot, "job_insights.py");
+  const server = path.join(helperRoot, "codex_async_mcp.py");
+  const id = "insight-job";
+  const rootSession = "11111111-2222-4333-8444-555555555555";
+  const childSession = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+  await mkdir(helperRoot, { recursive: true });
+  await Promise.all([
+    writeFile(server, "# companion marker\n", "utf8"),
+    writeFile(helper, [
+      "import json, sys",
+      "payload=json.load(sys.stdin)",
+      "jobs={}",
+      "for job in payload['jobs']:",
+      " jobs[job['job_id']]={'effective_status': 'stale', 'status_reason': '记录的进程不存在',",
+      `  'desktop_url': 'codex://threads/${rootSession}', 'agents': [{'session_id': '${childSession}', 'parent_id': '${rootSession}',`,
+      "  'name': 'Bohr', 'role': 'train', 'status': 'closed', 'status_reason': 'Codex 关联记录已关闭',",
+      "  'model': 'gpt-6.3-astra', 'reasoning_effort': 'ultra', 'depth': 1}]}",
+      "json.dump({'jobs': jobs}, sys.stdout, ensure_ascii=False)",
+    ].join("\n"), "utf8"),
+  ]);
+  await writeJob(extraDir, id, {
+    "meta.json": JSON.stringify({ started_at: "2026-12-09T04:31:46+08:00", status: "running", pid: 12345,
+      cwd: "X:\\work\\insights", session_id: rootSession, model: "gpt-6.3-astra", reasoning_effort: "ultra",
+      effort_source: "myass", effort_reason: "动画和多 Agent 协作" }),
+    "prompt.txt": "## Insight task",
+  });
+  const insightEnv = { ...env, CODEX_ORCHESTRATOR_SERVER: server, CODEX_ORCHESTRATOR_PYTHON: "python" };
+  const helperProbe = spawnSync("python", ["-u", helper, "--batch"], {
+    input: JSON.stringify({ jobs: [{ job_id: id }] }), encoding: "utf8",
+  });
+  assert.equal(helperProbe.status, 0, helperProbe.stderr);
+  assert.equal(JSON.parse(helperProbe.stdout).jobs[id].effective_status, "stale");
+  const job = await getJob(id, insightEnv);
+  assert.equal(job.summary.status, "stale");
+  assert.equal(job.summary.recorded_status, "running");
+  assert.equal(job.summary.desktop_url, `codex://threads/${rootSession}`);
+  assert.deepEqual(job.summary.insight.agents.map((agent) => [agent.name, agent.role, agent.desktop_url]),
+    [["Bohr", "train", `codex://threads/${childSession}`]]);
+  assert.equal(job.summary.effort_source, "myass");
+  assert.match(job.summary.effort_reason, /动画/);
+  const detail = await renderJob({
+    summary: { ...job.summary, token_usage: { input_tokens: 0, output_tokens: 0 } }, prompt: job.prompt,
+    events: [], related_jobs: [job.summary],
+  });
+  assert.match(detail.innerHTML, /运行记录已失效/);
+  assert.match(detail.innerHTML, new RegExp(`codex://threads/${rootSession}`));
+  assert.match(detail.innerHTML, /Astra 子 Agent/);
+  assert.match(detail.innerHTML, /Bohr/);
+  assert.match(detail.innerHTML, /train/);
+  assert.match(detail.innerHTML, new RegExp(childSession));
+});
+
 test("rejects traversal, credential paths, and unindexed ids", async () => {
   for (const id of ["../" + initial, "..", initial + "/auth.json", "a\\b", "auth.json", "bad\n", "missing"]) {
     assert.equal(await getJob(id, env), null, id);
@@ -695,6 +749,34 @@ test("renders topbar model/effort selectors, persists changes via /api/prefs, an
   await new Promise(setImmediate);
   assert.equal(modelSelect.value, "");
   assert.match(notice.textContent, /已恢复跟随 Codex 默认配置/);
+});
+
+test("labels Astra's resettable blank effort as task-based smart routing", async () => {
+  const state = {
+    models: [{ slug: "gpt-6.3-astra", display_name: "Astra 6.3", default_reasoning_level: "ultra",
+      efforts: ["medium", "high", "ultra"] }],
+    config_defaults: { model: "gpt-6.3-astra", reasoning_effort: "ultra" },
+    prefs: { model: "", reasoning_effort: "high", updated_at: "" },
+    effective: { model: "gpt-6.3-astra", reasoning_effort: "high" }, cache_available: true,
+  };
+  const elements = new Map();
+  function getElementById(id) {
+    if (!elements.has(id)) elements.set(id, { value: "", disabled: false, hidden: false, textContent: "", innerHTML: "",
+      contains: () => false, querySelectorAll: () => [], addEventListener(type, listener) { this[type] = listener; }, setAttribute() {} });
+    return elements.get(id);
+  }
+  runInNewContext(await readFile(new URL("../app.js", import.meta.url), "utf8"), {
+    document: { getElementById, body: { dataset: {} }, addEventListener() {} }, window: { addEventListener() {} },
+    location: { search: `?id=${initial}` }, URLSearchParams, clearTimeout, setTimeout: () => 1,
+    fetch: async (route) => route === "/api/models" ? { ok: true, json: async () => structuredClone(state) } :
+      { ok: true, json: async () => ({ jobs: [], has_running: false }) },
+  });
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  const effort = getElementById("effort-select");
+  assert.equal(effort.value, "high");
+  assert.match(effort.innerHTML, /智能分配（按任务）/);
+  assert.match(effort.title, /已固定为 high/);
 });
 
 async function workspaceApi(t, name) {

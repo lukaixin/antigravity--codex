@@ -47,6 +47,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import effort_policy
+import job_insights
 import myass_store
 from swarm_board import NAME as WORKER_NAME, atomic_write, exclusive_lock, post_message, read_messages
 
@@ -59,7 +61,7 @@ logging.basicConfig(
 LOGGER = logging.getLogger("codex-async-mcp")
 
 SERVER_NAME = "codex-orchestrator-bridge"
-SERVER_VERSION = "1.4.0"
+SERVER_VERSION = "1.5.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 DEFAULT_CODEX_EXE = "codex"
@@ -67,7 +69,16 @@ CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 VALID_SANDBOX_MODES = frozenset({"read-only", "workspace-write"})
 GIT_DIFF_EXCERPT_MAX_CHARS = 8000
 MODEL_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
-STANDARD_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
+ASTRA = "gpt-6.3-astra"
+EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+STANDARD_EFFORTS = frozenset(EFFORT_ORDER)
+TASK_LEVEL = {
+    "type": "string",
+    "enum": ["auto", "simple", "standard", "complex", "architecture", "creative", "long_running"],
+    "default": "auto",
+    "description": "Classify Astra work by scope, or use auto. Reserve creative for high-end animation or "
+                   "complex algorithms and long_running for explicitly requested prolonged autonomous work.",
+}
 HIGH_EFFORTS = frozenset({"high", "xhigh", "max", "ultra"})
 SAFE_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}")
 GIT_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
@@ -252,6 +263,9 @@ def _model_state() -> tuple[dict[str, Any], dict[str, list[str]]]:
     config = config or {}
     defaults = {"model": _string(config.get("model")), "reasoning_effort": _string(config.get("model_reasoning_effort"))}
     effective = {key: prefs[key] or defaults[key] for key in defaults}
+    effective["model"] = prefs["model"] or os.environ.get("MYASS_DEFAULT_MODEL", "").strip() or defaults["model"]
+    if effective["model"] == ASTRA and not prefs["reasoning_effort"]:
+        effective["reasoning_effort"] = "auto"
     return {
         "models": models, "config_defaults": defaults, "prefs": prefs, "effective": effective,
         "cache_available": cache_available, "prefs_file": str(prefs_file),
@@ -276,7 +290,7 @@ def _save_model_prefs(input: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Invalid model slug")
     if model and known and model not in known:
         raise ValueError(f"Unknown model: {model}")
-    supported = _supported_efforts(known, model or info["config_defaults"]["model"])
+    supported = _supported_efforts(known, model or os.environ.get("MYASS_DEFAULT_MODEL", "").strip() or info["config_defaults"]["model"])
     if effort and not has_effort and model != prefs["model"] and effort not in supported:
         effort = ""
     if has_effort and (not isinstance(effort, str) or (effort and effort not in supported)):
@@ -316,12 +330,18 @@ class ModelSelection:
     cli_effort: str
     quota_advisory: dict[str, Any] | None = None
     downgraded_from: str = ""
+    effort_source: str = ""
+    effort_reason: str = ""
+    task_level: str = "auto"
 
     def metadata(self) -> dict[str, Any]:
         result: dict[str, Any] = {
             "model": self.model,
             "reasoning_effort": self.reasoning_effort,
             "model_source": self.model_source,
+            "effort_source": self.effort_source,
+            "effort_reason": self.effort_reason,
+            "task_level": self.task_level,
         }
         if self.quota_advisory:
             result["quota_advisory"] = self.quota_advisory
@@ -330,7 +350,12 @@ class ModelSelection:
         return result
 
 
-def _select_job_model(model: str, effort: str, extra_config: list[str], *, quota_aware: bool = False) -> ModelSelection:
+def _select_job_model(model: str, effort: str, extra_config: list[str], *, quota_aware: bool = False,
+                      prompt: str = "", task_level: str = "auto", prior_effort: str = "") -> ModelSelection:
+    if task_level not in TASK_LEVEL["enum"]:
+        raise ValueError("Invalid task_level")
+    if not isinstance(effort, str) or (effort and effort not in STANDARD_EFFORTS):
+        raise ValueError("Invalid reasoning_effort")
     info, known = _model_state()
     prefs = info["prefs"]
     defaults = info["config_defaults"]
@@ -348,10 +373,28 @@ def _select_job_model(model: str, effort: str, extra_config: list[str], *, quota
     fallback = os.environ.get("MYASS_DEFAULT_MODEL", "").strip()
     selected_model = model or extra_model or prefs["model"] or fallback or defaults["model"]
     source = "override" if model or extra_model else "prefs" if prefs["model"] else "myass" if fallback else "codex_default"
-    preferred_effort = prefs["reasoning_effort"]
-    if not effort and not extra_effort and preferred_effort not in _supported_efforts(known, selected_model):
-        preferred_effort = ""
-    cli_effort = effort or preferred_effort
+    supported = known.get(selected_model) or STANDARD_EFFORTS
+    if effort and effort not in supported:
+        raise ValueError("Selected model does not support the requested reasoning_effort")
+    cli_effort = effort
+    if effort or extra_effort:
+        effort_source, reason = "override", "本次派单明确指定"
+    elif prior_effort and prior_effort in supported and task_level == "auto":
+        effort_source, reason, cli_effort = "resume", "沿用原会话思考强度", prior_effort
+    elif prefs["reasoning_effort"] and prefs["reasoning_effort"] in supported:
+        effort_source, reason, cli_effort = "prefs", "使用插件面板固定档位", prefs["reasoning_effort"]
+    elif selected_model == ASTRA:
+        effort_source = "gemini" if task_level != "auto" else "auto"
+        cli_effort, reason = effort_policy.recommend(prompt, task_level)
+        if cli_effort not in supported:
+            lower = [v for v in EFFORT_ORDER[:EFFORT_ORDER.index(cli_effort)] if v in supported]
+            available = [v for v in EFFORT_ORDER[:-1] if v in supported]
+            if not available:
+                raise ValueError("No compatible reasoning effort in the Astra catalog")
+            cli_effort = lower[-1] if lower else available[0]
+            reason += f"。按本机可用档位调整到 {cli_effort}"
+    else:
+        effort_source, reason = "codex_default", "沿用 Codex 默认设置"
     selected_effort = extra_effort or cli_effort or defaults["reasoning_effort"]
     advisory = _quota_advisory() if quota_aware else None
     downgraded_from = ""
@@ -359,10 +402,11 @@ def _select_job_model(model: str, effort: str, extra_config: list[str], *, quota
             and selected_effort in HIGH_EFFORTS and "medium" in _supported_efforts(known, selected_model)):
         downgraded_from = selected_effort
         selected_effort = cli_effort = "medium"
+        effort_source, reason = "quota", f"已启用额度保护，{downgraded_from} 调整为 medium"
     return ModelSelection(
         selected_model, selected_effort, source,
         model or ("" if extra_model else prefs["model"] or fallback), "" if extra_effort else cli_effort,
-        advisory, downgraded_from,
+        advisory, downgraded_from, effort_source, reason, task_level,
     )
 
 
@@ -1443,6 +1487,11 @@ class JobState:
                     pass
                 setattr(self, attr, None)
 
+    def session_fields(self) -> dict[str, Any]:
+        ephemeral = "--ephemeral" in self.command
+        return {"session_id": self.session_id, "ephemeral": ephemeral,
+                "desktop_url": job_insights.desktop_url(self.session_id, ephemeral)}
+
     def write_meta(self) -> None:
         meta = {
             "job_id": self.job_id,
@@ -1454,7 +1503,7 @@ class JobState:
             "git_root": str(self.git_root) if self.git_root else None,
             "snapshot_error": self.snapshot_error,
             "pid": self.process.pid,
-            "session_id": self.session_id,
+            **self.session_fields(),
             "exit_code": self.exit_code,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
@@ -1543,10 +1592,13 @@ class CodexJobManager:
                     or any(member["name"] == name for member in roster)
                     or not role.strip() or not prompt.strip() or sandbox not in ("workspace-write", "read-only")):
                 raise ValueError(f"Invalid or duplicate Worker: {name}")
+            if worker.get("task_level", "auto") not in TASK_LEVEL["enum"]:
+                raise ValueError("Invalid Worker task_level")
             for key in ("model", "reasoning_effort"):
                 if key in worker and not isinstance(worker[key], str):
                     raise ValueError(f"{key} must be a string")
             roster.append({"name": name, "role": role, "prompt": prompt, "sandbox": sandbox,
+                           "task_level": worker.get("task_level", "auto"),
                            "model": worker.get("model", ""), "reasoning_effort": worker.get("reasoning_effort", "")})
 
         requested_cwd = self._resolve_cwd(cwd)
@@ -1596,12 +1648,13 @@ class CodexJobManager:
                 job = self.start_job(
                     prompt=f"{protocol}\nTeam goal: {goal}\n\n{worker['prompt']}", cwd=str(worker_cwd),
                     sandbox=worker["sandbox"], model=worker["model"], reasoning_effort=worker["reasoning_effort"],
-                    add_dirs=[board], job_root=jobs_root,
+                    task_level=worker["task_level"], add_dirs=[board], job_root=jobs_root,
                 )
                 state["workers"].append({
                     "name": name, "role": worker["role"], "sandbox": worker["sandbox"], "branch": branch,
                     "worktree_path": str(worktree), "cwd": str(worker_cwd),
-                    **{key: job[key] for key in ("job_id", "status", "model", "reasoning_effort")},
+                    **{key: job[key] for key in ("job_id", "status", "model", "reasoning_effort",
+                                                 "effort_source", "effort_reason", "task_level")},
                 })
             _write_json(directory / "swarm.json", state)
         except Exception:
@@ -1612,6 +1665,8 @@ class CodexJobManager:
                 if removed.returncode == 0:
                     _git(root, "branch", "-D", branch, check=False)
             raise
+        for worker in state["workers"]:
+            worker.update(self._jobs[worker["job_id"]].session_fields())
         return state
 
     def _worker_status(self, directory: Path, worker: dict) -> dict:
@@ -1620,9 +1675,11 @@ class CodexJobManager:
         if job_id in self._jobs:
             details = self.status_job(job_id=job_id)
         else:
-            meta = _read_json_object(job_dir / "meta.json")
-            details = {key: meta[key] for key in ("status", "session_id", "started_at", "finished_at", "exit_code")
-                       if key in meta}
+            details = self._history_entry(job_dir)
+            if details:
+                self._decorate_jobs([details])
+            else:
+                details = {"status": "unknown"}
             if details.get("started_at"):
                 end = datetime.datetime.fromisoformat(details.get("finished_at") or _now_iso())
                 start = datetime.datetime.fromisoformat(details["started_at"])
@@ -1650,7 +1707,7 @@ class CodexJobManager:
                 if job_id in self._jobs:
                     job = self._jobs[job_id]
                     new_events = self._drain_events(job, include_partial_tail=status["status"] != "running")
-                    status["session_id"] = job.session_id
+                    status.update(job.session_fields())
                 name = worker["name"]
                 current[name] = (job_id, status["status"])
                 if new_events or current[name] != previous.get(name):
@@ -1763,6 +1820,16 @@ class CodexJobManager:
         meta_file = job_dir / "meta.json"
 
         prompt_file.write_text(prompt, encoding="utf-8", newline="\n")
+        # Take Git snapshots before timestamping the child. Large checkouts may need several seconds.
+        base_head = _get_git_head(cwd_path)
+        initial_paths = None
+        git_root = None
+        if base_head:
+            try:
+                git_root = _git_root(cwd_path)
+                initial_paths = set(_status_paths(git_root))
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                LOGGER.warning("Could not capture job baseline: %s", exc)
         started_at = datetime.datetime.now().astimezone().isoformat(timespec="microseconds")
         header_lines = [
             f"# Codex Job `{job_id}`",
@@ -1773,23 +1840,18 @@ class CodexJobManager:
             f"- **Model**: `{selection.model}`",
             f"- **Reasoning effort**: `{selection.reasoning_effort}`",
             f"- **Model source**: `{selection.model_source}`",
+            f"- **选档依据**: {selection.effort_reason} (`{selection.effort_source}`)",
         ]
         if sandbox_label:
             header_lines.append(f"- **Sandbox**: `{sandbox_label}`")
         if initial_session_id:
             header_lines.append(f"- **Resumed Session**: `{initial_session_id}`")
+            resume_url = job_insights.desktop_url(initial_session_id, "--ephemeral" in cmd)
+            if resume_url:
+                header_lines.append(f"- [在 Codex Desktop 打开]({resume_url})")
         header_lines.extend(["", "## Progress", ""])
         progress_file.write_text("\n".join(header_lines), encoding="utf-8", newline="\n")
 
-        base_head = _get_git_head(cwd_path)
-        initial_paths = None
-        git_root = None
-        if base_head:
-            try:
-                git_root = _git_root(cwd_path)
-                initial_paths = set(_status_paths(git_root))
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                LOGGER.warning("Could not capture job baseline: %s", exc)
         events_fh = events_file.open("wb")
         stderr_fh = stderr_file.open("wb")
         try:
@@ -1861,11 +1923,35 @@ class CodexJobManager:
         job.write_meta()
         with self._lock:
             self._jobs[job_id] = job
+
+        identified = threading.Event()
+
         def finalize_when_done() -> None:
-            proc.wait()
-            self._refresh_process_state(job)
+            # The CLI announces its id asynchronously. Peek without consuming the wait cursor.
+            try:
+                for _ in range(80):
+                    if job.session_id or proc.poll() is not None:
+                        break
+                    with events_file.open("rb") as stream:
+                        head = stream.read(65536)
+                    for line in head[:head.rfind(b"\n") + 1].splitlines():
+                        sid, _ = _parse_codex_event(line.decode("utf-8", "replace"))
+                        if sid:
+                            self._record_session(job, sid)
+                            break
+                    if job.session_id:
+                        break
+                    time.sleep(0.15)
+            except OSError as exc:
+                LOGGER.debug("Could not peek at CLI session for %s: %s", job_id, exc)
+            finally:
+                identified.set()
+                proc.wait()
+                self._refresh_process_state(job)
 
         threading.Thread(target=finalize_when_done, daemon=True).start()
+        if not initial_session_id and "--ephemeral" not in cmd and selection.model == ASTRA:
+            identified.wait(timeout=0.85)
         LOGGER.info("Started job %s (mode=%s, pid=%s, cwd=%s)", job_id, mode, proc.pid, cwd_path)
         return job
 
@@ -1882,6 +1968,7 @@ class CodexJobManager:
         ephemeral: bool = False,
         skip_git_repo_check: bool = False,
         extra_config: list[str] | None = None,
+        task_level: str = "auto",
         add_dirs: list[Path] | None = None,
         job_root: Path | None = None,
     ) -> dict[str, Any]:
@@ -1893,7 +1980,8 @@ class CodexJobManager:
             raise FileNotFoundError(f"report_schema.json not found at {self.schema_path}")
 
         configs = [cfg.strip() for cfg in extra_config or [] if isinstance(cfg, str) and cfg.strip()]
-        selection = _select_job_model(model, reasoning_effort, configs, quota_aware=True)
+        selection = _select_job_model(model, reasoning_effort, configs, quota_aware=True,
+                                      prompt=prompt, task_level=task_level)
         cwd_path = self._resolve_cwd(cwd)
         base_cmd = _resolve_base_command()
         job_id, job_dir = self._create_job_dir(cwd_path, job_root)
@@ -1947,6 +2035,7 @@ class CodexJobManager:
             "job_id": job.job_id,
             "status": job.status,
             **selection.metadata(),
+            **job.session_fields(),
             "job_dir": str(job.job_dir),
             "progress_file": str(job.progress_file),
             "report_file": str(job.report_file),
@@ -1968,6 +2057,8 @@ class CodexJobManager:
         extra_config: list[str] | None = None,
         job_root: Path | None = None,
         sandbox_label: str = "",
+        task_level: str = "auto",
+        prior_effort: str = "",
     ) -> dict[str, Any]:
         if not isinstance(session_id, str) or not session_id.strip():
             raise ValueError("session_id must be a non-empty string")
@@ -1977,7 +2068,8 @@ class CodexJobManager:
             raise FileNotFoundError(f"report_schema.json not found at {self.schema_path}")
 
         configs = [cfg.strip() for cfg in extra_config or [] if isinstance(cfg, str) and cfg.strip()]
-        selection = _select_job_model(model, reasoning_effort, configs)
+        selection = _select_job_model(model, reasoning_effort, configs, prompt=prompt,
+                                      task_level=task_level, prior_effort=prior_effort)
         cwd_path = self._resolve_cwd(cwd)
         base_cmd = _resolve_base_command()
         job_id, job_dir = self._create_job_dir(cwd_path, job_root)
@@ -2024,7 +2116,7 @@ class CodexJobManager:
             "job_id": job.job_id,
             "status": job.status,
             **selection.metadata(),
-            "session_id": job.session_id,
+            **job.session_fields(),
             "job_dir": str(job.job_dir),
             "progress_file": str(job.progress_file),
             "report_file": str(job.report_file),
@@ -2039,6 +2131,16 @@ class CodexJobManager:
         if job is None:
             raise KeyError(f"Unknown job_id: {job_id}")
         return job
+
+    def _record_session(self, job: JobState, session_id: str) -> None:
+        with self._lock:
+            if job.session_id:
+                return
+            job.session_id = session_id
+            url = job.session_fields()["desktop_url"]
+            if url:
+                self._append_progress_lines(job, [f"- [在 Codex Desktop 打开]({url})"])
+            job.write_meta()
 
     def _append_progress_lines(self, job: JobState, lines: list[str]) -> None:
         if not lines:
@@ -2069,8 +2171,9 @@ class CodexJobManager:
             if not job.session_id:
                 with job.events_file.open(encoding="utf-8", errors="replace") as events:
                     for line in events:
-                        job.session_id, _ = _parse_codex_event(line)
-                        if job.session_id:
+                        sid, _ = _parse_codex_event(line)
+                        if sid:
+                            self._record_session(job, sid)
                             break
             _save_diff(job)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -2115,9 +2218,7 @@ class CodexJobManager:
         for raw_line in text.splitlines():
             sid, evt = _parse_codex_event(raw_line)
             if sid and not job.session_id:
-                with self._lock:
-                    job.session_id = job.session_id or sid
-                    job.write_meta()
+                self._record_session(job, sid)
             if evt is not None:
                 new_events.append(evt)
                 progress_lines.append(f"- [{evt['timestamp']}] {evt['summary']}")
@@ -2227,7 +2328,10 @@ class CodexJobManager:
             "new_events": collected_events,
             "elapsed_seconds": job.elapsed_seconds(),
             "silent_seconds": job.silent_seconds(),
-            "session_id": job.session_id,
+            **job.session_fields(),
+            **job.selection.metadata(),
+            "pid": job.process.pid,
+            "started_at": job.started_at,
             "progress_file": str(job.progress_file),
             "report_file": str(job.report_file),
         }
@@ -2242,10 +2346,18 @@ class CodexJobManager:
             payload["git_diff_truncated"] = git_ctx["git_diff_truncated"]
             payload["untracked_files"] = git_ctx["untracked_files"]
 
+        self._decorate_jobs([payload])
+        if any(evt.get("type") == "thread.started" for evt in collected_events) and payload["desktop_url"]:
+            payload["latest_progress"] = (f'{job.selection.model} · {job.selection.reasoning_effort} · '
+                                          f'{job.selection.effort_reason} [在 Codex Desktop 打开]({payload["desktop_url"]})')
+        elif collected_events:
+            payload["latest_progress"] = _truncate(collected_events[-1]["summary"])
         return payload
 
     def status_job(self, *, job_id: str) -> dict[str, Any]:
         """Non-blocking snapshot of job state without consuming codex_wait's event cursor."""
+        if job_id not in self._jobs:
+            return self._historical_status(job_id)
         job = self._get_job(job_id)
         self._refresh_process_state(job)
         unread_bytes = 0
@@ -2260,7 +2372,7 @@ class CodexJobManager:
             "status": job.status,
             "pid": job.process.pid,
             "cwd": str(job.cwd),
-            "session_id": job.session_id,
+            **job.session_fields(),
             "elapsed_seconds": job.elapsed_seconds(),
             "silent_seconds": job.silent_seconds(),
             "total_events_seen": job.total_events,
@@ -2279,14 +2391,64 @@ class CodexJobManager:
             result["git_diff_excerpt"] = git_ctx["git_diff_excerpt"]
             result["git_diff_truncated"] = git_ctx["git_diff_truncated"]
             result["untracked_files"] = git_ctx["untracked_files"]
+        self._decorate_jobs([result])
         return result
 
-    def list_jobs(self) -> dict[str, Any]:
+    @staticmethod
+    def _decorate_jobs(items: list[dict]) -> None:
+        # Status is derived, never written back to another MCP process's files.
+        if not items:
+            return
+        info = job_insights.insights(items)
+        for item in items:
+            item.update(info.get(item["job_id"], {}))
+            if item.get("effective_status") == "stale":
+                if item.get("historical"):
+                    item["recorded_status"] = item["status"]
+                    item["status"] = "stale"
+                else:
+                    # Our own Popen handle takes precedence over any PID lookup race.
+                    item.update(effective_status=item["status"], status_reason="等待进程返回最终状态")
+
+    @staticmethod
+    def _history_entry(directory: Path) -> dict:
+        if not re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{6}", directory.name) or directory.resolve() != directory:
+            return {}
+        meta = _read_json_object(directory / "meta.json")
+        if meta.get("job_id") != directory.name or not _string(meta.get("cwd")):
+            return {}
+        item = {k: meta.get(k) for k in (
+            "job_id", "mode", "status", "cwd", "pid", "session_id", "started_at", "finished_at",
+            "exit_code", "model", "reasoning_effort", "model_source", "effort_source", "effort_reason", "task_level"
+        )}
+        command = meta.get("command")
+        item["ephemeral"] = meta.get("ephemeral") is True or (isinstance(command, list) and "--ephemeral" in command)
+        item["progress_file"] = str(directory / "progress.md")
+        item["historical"] = True
+        return item
+
+    def _historical_status(self, job_id: str) -> dict:
+        if isinstance(job_id, str) and re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{6}", job_id):
+            for root in self._roots():
+                item = self._history_entry(root / job_id)
+                if item:
+                    self._decorate_jobs([item])
+                    return item
+        raise KeyError(f"Unknown job_id: {job_id}")
+
+    def list_jobs(self, *, cwd: str = "", limit: int = 25) -> dict[str, Any]:
         with self._lock:
             jobs = list(self._jobs.values())
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("limit must be 1..100")
+        if cwd and not Path(cwd).is_absolute():
+            raise ValueError("Use the current project's absolute path")
+        project = self._resolve_cwd(cwd) if cwd else None
         jobs.sort(key=lambda j: j.started_monotonic, reverse=True)
         items: list[dict[str, Any]] = []
         for job in jobs:
+            if project and job.cwd != project:
+                continue
             self._refresh_process_state(job)
             items.append(
                 {
@@ -2294,7 +2456,9 @@ class CodexJobManager:
                     "mode": job.mode,
                     "status": job.status,
                     "cwd": str(job.cwd),
-                    "session_id": job.session_id,
+                    **job.session_fields(),
+                    **job.selection.metadata(),
+                    "pid": job.process.pid,
                     "elapsed_seconds": job.elapsed_seconds(),
                     "silent_seconds": job.silent_seconds(),
                     "started_at": job.started_at,
@@ -2302,6 +2466,21 @@ class CodexJobManager:
                     "progress_file": str(job.progress_file),
                 }
             )
+        if project:
+            # Explicit cwd opts into this project's snapshots across MCP restarts.
+            known = {item["job_id"] for item in items}
+            root = self._jobs_root(project)
+            for path in sorted(root.glob("*/meta.json"), reverse=True):
+                if path.parent.name in known:
+                    continue
+                item = self._history_entry(path.parent)
+                if item and Path(item["cwd"]) == project:
+                    items.append(item)
+                    if len(items) >= limit + len(known):
+                        break
+            items.sort(key=lambda item: item["job_id"], reverse=True)
+            items = items[:limit]
+        self._decorate_jobs(items)
         return {"jobs": items, "count": len(items)}
 
     def cancel_job(self, *, job_id: str) -> dict[str, Any]:
@@ -2391,8 +2570,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "reasoning_effort": {
                     "type": "string",
                     "default": "",
-                    "description": "Optional reasoning effort override (-c model_reasoning_effort=\"<val>\").",
+                    "description": "Only set when the user explicitly names an effort. Omit for automatic selection.",
                 },
+                "task_level": TASK_LEVEL,
                 "worktree": {
                     "type": "boolean",
                     "default": False,
@@ -2457,6 +2637,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "task_level": TASK_LEVEL,
                 "session_id": {
                     "type": "string",
                     "description": "Session / thread ID returned by an earlier Codex job.",
@@ -2482,7 +2663,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "reasoning_effort": {
                     "type": "string",
                     "default": "",
-                    "description": "Optional reasoning effort override (-c model_reasoning_effort=\"<val>\").",
+                    "description": "Only set when the user explicitly names an effort. Omit to inherit the original task.",
                 },
                 "skip_git_repo_check": {
                     "type": "boolean",
@@ -2518,10 +2699,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "codex_list_jobs",
-        "description": "List all Codex jobs created in this MCP server session (newest first).",
+        "description": "List jobs with Desktop links, child agents and stale detection. Pass the active absolute cwd "
+                       "for recent jobs in this project across MCP restarts. Omit cwd for this MCP process only.",
         "inputSchema": {
             "type": "object",
-            "properties": {},
+            "properties": {"cwd": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}},
         },
     },
     {
@@ -2546,7 +2728,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "codex_set_defaults",
         "description": (
-            "Update shared orchestrator preferences. Use an empty string to follow Codex config "
+            "Update shared orchestrator preferences. Empty effort enables Astra auto selection or follows Codex defaults "
             "for that field, or omit both fields to reset both."
         ),
         "inputSchema": {
@@ -2597,7 +2779,7 @@ WORKSPACE_TOOL_DEFINITIONS = [
                                    "properties": {
                                        "name": {**STRING, "pattern": "^[a-z0-9][a-z0-9_-]{0,23}$"},
                                        "role": STRING, "prompt": STRING, "model": STRING,
-                                       "reasoning_effort": STRING,
+                                       "reasoning_effort": STRING, "task_level": TASK_LEVEL,
                                        "sandbox": {**STRING, "enum": ["workspace-write", "read-only"],
                                                    "default": "workspace-write"},
                                    }},
@@ -2619,7 +2801,8 @@ WORKSPACE_CURSOR = "workspace-tools"
 WORKSPACE_TOOL_NAMES = {tool["name"] for tool in WORKSPACE_TOOL_DEFINITIONS}
 
 
-def _myass_sandbox(name: str, args: dict[str, Any], jobs: Path) -> str:
+def _myass_sandbox(name: str, args: dict[str, Any], jobs: Path,
+                   previous: dict[str, str] | None = None) -> str:
     """Preserve the sandbox of the original MyAss handoff across MCP restarts."""
     configs = args.get("extra_config", [])
     if not isinstance(configs, list) or len(configs) > 1:
@@ -2648,9 +2831,11 @@ def _myass_sandbox(name: str, args: dict[str, Any], jobs: Path) -> str:
         meta = _read_json_object(path)
         if meta.get("session_id") != session:
             continue
-        previous = _string(meta.get("cwd"))
-        if not previous or Path(previous).resolve() != cwd:
+        previous_cwd = _string(meta.get("cwd"))
+        if not previous_cwd or Path(previous_cwd).resolve() != cwd:
             raise ValueError("Resume from the same working directory as the original job")
+        if previous is not None and not previous:
+            previous.update({key: _string(meta.get(key)) for key in ("model", "reasoning_effort")})
         # Old resume records did not store the sandbox label. Find the original job.
         mode = _string(meta.get("sandbox"))
         if not mode:
@@ -2747,9 +2932,10 @@ class StdioMcpServer:
             if not Path(args.get("cwd") or "").is_absolute():
                 raise ValueError("Provide the active workspace absolute path explicitly")
         resume_sandbox = ""
+        previous: dict[str, str] = {}
         if (os.environ.get("MYASS_ROOT") and os.environ.get("CODEX_JOBS_ROOT")
                 and name in ("codex_start", "codex_resume")):
-            mode = _myass_sandbox(name, args, self.manager._jobs_root(Path(args["cwd"])))
+            mode = _myass_sandbox(name, args, self.manager._jobs_root(Path(args["cwd"])), previous)
             # Only pass the normalized mode. A free-form CLI override can change permissions.
             args = {**args, "extra_config": []}
             if name == "codex_resume":
@@ -2792,7 +2978,8 @@ class StdioMcpServer:
                     "Give a minimal counterexample or mark the concern unverified; include missing coverage."
                 )
             job = self.manager.start_job(prompt=prompt, cwd=str(root), sandbox="read-only",
-                                         approval_policy="never", ephemeral=True)
+                                         approval_policy="never", ephemeral=True,
+                                         task_level="complex" if args.get("strict") else "standard")
             return {**job, **scope}
         if name == "codex_start":
             return self.manager.start_job(
@@ -2802,6 +2989,7 @@ class StdioMcpServer:
                 approval_policy=args.get("approval_policy", "never"),
                 model=args.get("model", ""),
                 reasoning_effort=args.get("reasoning_effort", ""),
+                task_level=args.get("task_level", "auto"),
                 worktree=bool(args.get("worktree", False)),
                 ephemeral=bool(args.get("ephemeral", False)),
                 skip_git_repo_check=bool(args.get("skip_git_repo_check", False)),
@@ -2819,16 +3007,19 @@ class StdioMcpServer:
                 prompt=args.get("prompt", ""),
                 cwd=args.get("cwd", ""),
                 approval_policy=args.get("approval_policy", "never"),
-                model=args.get("model", ""),
+                model=args.get("model") or previous.get("model", ""),
                 reasoning_effort=args.get("reasoning_effort", ""),
                 skip_git_repo_check=bool(args.get("skip_git_repo_check", False)),
                 extra_config=args.get("extra_config") or [],
                 sandbox_label=resume_sandbox,
+                task_level=args.get("task_level", "auto"),
+                prior_effort=previous.get("reasoning_effort", "") if not args.get("model")
+                            or args.get("model") == previous.get("model") else "",
             )
         if name == "codex_status":
             return self.manager.status_job(job_id=args.get("job_id", ""))
         if name == "codex_list_jobs":
-            return self.manager.list_jobs()
+            return self.manager.list_jobs(cwd=args.get("cwd", ""), limit=args.get("limit", 25))
         if name == "codex_cancel":
             return self.manager.cancel_job(job_id=args.get("job_id", ""))
         if name in WORKSPACE_TOOL_NAMES:

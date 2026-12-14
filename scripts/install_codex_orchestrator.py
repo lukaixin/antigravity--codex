@@ -197,7 +197,7 @@ def build_plan(args: argparse.Namespace, root: Path) -> dict[Path, str]:
             plan[dest / swarm_board] = read_text(workspace / swarm_board)
         plan[dest / schema] = read_text(workspace / schema)
         plan[dest / skill] = portable_skill(read_text(workspace / skill))
-        for helper in ("myass_store.py", "desktop_review.py"):
+        for helper in ("myass_store.py", "desktop_review.py", "effort_policy.py", "job_insights.py"):
             plan[dest / "server" / helper] = read_text(workspace / "server" / helper)
         for name in ("product-discovery-design", "product-experience-review", "engineering-knowledge-capture"):
             rel = Path("skills", name, "SKILL.md")
